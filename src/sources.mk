@@ -145,6 +145,7 @@ APP_SRCS = \
     src/library/metadata/parsing/metadata_id3.c \
     src/library/metadata/parsing/metadata_iff.c \
     src/library/metadata/parsing/metadata_xiph_mp4.c \
+    src/library/metadata/pinyin.c \
     src/library/metadata/scan/library_scan.c \
     src/library/metadata/scan/library_scan_tags.c \
     src/library/metadata/scan/library_walk.c \

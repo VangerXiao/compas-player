@@ -13,8 +13,10 @@
 
 /* On-card database version (recorded in its index metadata). v10 retains
  * v9's binary layouts but certifies a full read with multi-value tag support.
- * Older stored tags stay v9 until explicitly refreshed. */
-#define TAGCACHE_DATABASE_FORMAT 10u
+ * v13 is the CN build: pinyin collation changes the index order, so it must be
+ * above upstream v10 and the old CN v12. Older stored tags stay v10 until
+ * explicitly refreshed. */
+#define TAGCACHE_DATABASE_FORMAT 13u
 
 #define TAGCACHE_PATH_MAX 600
 #define TAGCACHE_TAG_MAX 128

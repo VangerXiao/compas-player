@@ -158,8 +158,10 @@ typedef struct {
 #define reader_query_cache_values (READER->query_cache_values)
 
 #define TC_INDEX_VERSION TAGCACHE_DATABASE_FORMAT
-/* v10 requires re-reading tags, not merely rebuilding derived indexes. */
-#define TC_INDEX_MIGRATE_BELOW 10u
+/* v10 requires re-reading tags, not merely rebuilding derived indexes.
+ * v13 is the CN pinyin-order index; older indexes (including upstream v10 and
+ * old CN v12) are rebuilt. */
+#define TC_INDEX_MIGRATE_BELOW 13u
 
 struct tc_index_meta {
     uint32_t magic;

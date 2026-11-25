@@ -12,6 +12,152 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+
+/* ---- GitHub proxy fallback chain -------------------------------------- *
+ * Mirrors Shelf's network policy: a primary proxy (or direct), then a
+ * deduplicated chain of healthy mirrors, then direct as the final fallback.
+ * Config: /usr/data/.compas/github_mirror.txt
+ *   absent / gh-proxy.org  -> gh-proxy.org first
+ *   fastly.jsdelivr.net    -> fastly jsDelivr first (raw.githubusercontent only)
+ *   cdn.jsdelivr.net       -> jsDelivr first (raw.githubusercontent only)
+ *   off / none / direct    -> direct first, mirrors as fallback
+ *   https://...            -> custom prefix first, built-in mirrors + direct fallback
+ * Only GitHub hosts are rewritten; other URLs keep a single direct candidate. */
+#define GITHUB_PROXY_CONFIG "/usr/data/.compas/github_mirror.txt"
+#define GITHUB_PROXY_URL_MAX 768
+#define GITHUB_PROXY_MAX_CANDIDATES 6
+
+enum {
+    GH_PROXY_GHPROXY_ORG = 0,
+    GH_PROXY_FASTLY_JSD,
+    GH_PROXY_JSDELIVR,
+    GH_PROXY_CUSTOM,
+    GH_PROXY_DIRECT
+};
+
+static bool s_gh_proxy_loaded;
+static int s_gh_proxy_mode = GH_PROXY_GHPROXY_ORG;
+static char s_gh_proxy_custom[256];
+
+static bool gh_proxy_is_github(const char * url) {
+    static const char * const prefixes[] = {
+        "https://github.com/",
+        "https://raw.githubusercontent.com/",
+        "https://api.github.com/",
+        "https://codeload.github.com/",
+        "https://objects.githubusercontent.com/",
+    };
+    if (!url) return false;
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++)
+        if (strncmp(url, prefixes[i], strlen(prefixes[i])) == 0) return true;
+    return false;
+}
+
+static bool gh_proxy_contains_ci(const char * haystack, const char * needle) {
+    if (!haystack || !needle || !needle[0]) return false;
+    size_t n = strlen(needle);
+    for (const char * h = haystack; *h; h++)
+        if (strncasecmp(h, needle, n) == 0) return true;
+    return false;
+}
+
+static void gh_proxy_join_prefix(const char * prefix, const char * raw, char * out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!prefix || !prefix[0]) { snprintf(out, cap, "%s", raw ? raw : ""); return; }
+    size_t plen = strlen(prefix);
+    if (prefix[plen - 1] == '/') snprintf(out, cap, "%s%s", prefix, raw);
+    else snprintf(out, cap, "%s/%s", prefix, raw);
+}
+
+static void gh_proxy_rewrite_for_mode(const char * raw, int mode, char * out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!raw || !raw[0]) return;
+    if (!gh_proxy_is_github(raw)) { snprintf(out, cap, "%s", raw); return; }
+
+    bool is_raw = strncmp(raw, "https://raw.githubusercontent.com/", 34) == 0;
+    if ((mode == GH_PROXY_FASTLY_JSD || mode == GH_PROXY_JSDELIVR) && is_raw) {
+        const char * host = (mode == GH_PROXY_FASTLY_JSD) ? "fastly.jsdelivr.net" : "cdn.jsdelivr.net";
+        const char * p = raw + 34;
+        const char * s1 = strchr(p, '/');
+        const char * s2 = s1 ? strchr(s1 + 1, '/') : NULL;
+        const char * s3 = s2 ? strchr(s2 + 1, '/') : NULL;
+        if (s1 && s2 && s3) {
+            snprintf(out, cap, "https://%s/gh/%.*s@%.*s%s", host,
+                     (int) (s2 - p), p, (int) (s3 - (s2 + 1)), s2 + 1, s3);
+            return;
+        }
+    }
+
+    const char * prefix = "https://gh-proxy.org/";
+    if (mode == GH_PROXY_CUSTOM && s_gh_proxy_custom[0]) prefix = s_gh_proxy_custom;
+    gh_proxy_join_prefix(prefix, raw, out, cap);
+}
+
+static void gh_proxy_load_config(void) {
+    if (s_gh_proxy_loaded) return;
+    s_gh_proxy_loaded = true;
+    FILE * f = fopen(GITHUB_PROXY_CONFIG, "r");
+    if (!f) return;
+    char line[256];
+    if (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ' || line[n - 1] == '\t'))
+            line[--n] = '\0';
+        if (!line[0] || !strcasecmp(line, "off") || !strcasecmp(line, "none") || !strcasecmp(line, "direct")) {
+            s_gh_proxy_mode = GH_PROXY_DIRECT;
+        } else if (!strcasecmp(line, "gh-proxy.org") || !strcasecmp(line, "ghproxy")) {
+            s_gh_proxy_mode = GH_PROXY_GHPROXY_ORG;
+        } else if (gh_proxy_contains_ci(line, "fastly") && gh_proxy_contains_ci(line, "jsdelivr")) {
+            s_gh_proxy_mode = GH_PROXY_FASTLY_JSD;
+        } else if (gh_proxy_contains_ci(line, "jsdelivr")) {
+            s_gh_proxy_mode = GH_PROXY_JSDELIVR;
+        } else if (strncasecmp(line, "http://", 7) == 0 || strncasecmp(line, "https://", 8) == 0) {
+            s_gh_proxy_mode = GH_PROXY_CUSTOM;
+            snprintf(s_gh_proxy_custom, sizeof(s_gh_proxy_custom), "%s", line);
+        } else {
+            s_gh_proxy_mode = GH_PROXY_GHPROXY_ORG;
+        }
+    }
+    fclose(f);
+}
+
+static void gh_proxy_add_candidate(char out[][GITHUB_PROXY_URL_MAX], int * count, int max_out, const char * url) {
+    if (!url || !url[0] || !count || *count >= max_out) return;
+    for (int i = 0; i < *count; i++)
+        if (strcmp(out[i], url) == 0) return;
+    snprintf(out[*count], GITHUB_PROXY_URL_MAX, "%s", url);
+    (*count)++;
+}
+
+static int gh_proxy_candidates(const char * raw_url, char out[][GITHUB_PROXY_URL_MAX], int max_out) {
+    if (!raw_url || !raw_url[0] || !out || max_out <= 0) return 0;
+    int n = 0;
+    if (!gh_proxy_is_github(raw_url)) {
+        gh_proxy_add_candidate(out, &n, max_out, raw_url);
+        return n;
+    }
+    gh_proxy_load_config();
+    char tmp[GITHUB_PROXY_URL_MAX];
+    if (s_gh_proxy_mode == GH_PROXY_DIRECT) {
+        gh_proxy_add_candidate(out, &n, max_out, raw_url);
+    } else {
+        gh_proxy_rewrite_for_mode(raw_url, s_gh_proxy_mode, tmp, sizeof(tmp));
+        gh_proxy_add_candidate(out, &n, max_out, tmp);
+    }
+    static const int fallbacks[] = {
+        GH_PROXY_GHPROXY_ORG,
+        GH_PROXY_FASTLY_JSD,
+        GH_PROXY_JSDELIVR,
+    };
+    for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+        gh_proxy_rewrite_for_mode(raw_url, fallbacks[i], tmp, sizeof(tmp));
+        gh_proxy_add_candidate(out, &n, max_out, tmp);
+    }
+    gh_proxy_add_candidate(out, &n, max_out, raw_url);
+    return n;
+}
+
 /* The response body of a buffered request, growing up to max_size. */
 typedef struct {
     uint8_t * data;
@@ -548,15 +694,32 @@ bool http_request_ex(const http_request_t * req_in, http_cancel_token_t * cancel
     /* Local, mutable copy -- http_request_ex_internal() strips headers /
      * rewrites method/body across redirect hops, and must never do so on
      * the caller's own struct. */
-    http_request_t req = *req_in;
-    if (req.connect_timeout_ms > HTTP_REQUEST_MAX_TIMEOUT_MS) req.connect_timeout_ms = HTTP_REQUEST_MAX_TIMEOUT_MS;
-    if (req.read_timeout_ms > HTTP_REQUEST_MAX_TIMEOUT_MS) req.read_timeout_ms = HTTP_REQUEST_MAX_TIMEOUT_MS;
-    if (req.total_timeout_ms > HTTP_REQUEST_MAX_TIMEOUT_MS) req.total_timeout_ms = HTTP_REQUEST_MAX_TIMEOUT_MS;
-    if (req.redirect_limit > HTTP_REQUEST_MAX_REDIRECTS) req.redirect_limit = HTTP_REQUEST_MAX_REDIRECTS;
-    if (req.redirect_limit < 0) req.redirect_limit = 0;
+    http_request_t req_base = *req_in;
+    if (req_base.connect_timeout_ms > HTTP_REQUEST_MAX_TIMEOUT_MS) req_base.connect_timeout_ms = HTTP_REQUEST_MAX_TIMEOUT_MS;
+    if (req_base.read_timeout_ms > HTTP_REQUEST_MAX_TIMEOUT_MS) req_base.read_timeout_ms = HTTP_REQUEST_MAX_TIMEOUT_MS;
+    if (req_base.total_timeout_ms > HTTP_REQUEST_MAX_TIMEOUT_MS) req_base.total_timeout_ms = HTTP_REQUEST_MAX_TIMEOUT_MS;
+    if (req_base.redirect_limit > HTTP_REQUEST_MAX_REDIRECTS) req_base.redirect_limit = HTTP_REQUEST_MAX_REDIRECTS;
+    if (req_base.redirect_limit < 0) req_base.redirect_limit = 0;
 
-    uint64_t deadline = req.total_timeout_ms > 0 ? monotonic_ms() + req.total_timeout_ms : 0;
-    return http_request_ex_internal(&req, cancel, resp, req.url, req.redirect_limit, deadline);
+    char candidates[GITHUB_PROXY_MAX_CANDIDATES][GITHUB_PROXY_URL_MAX];
+    int candidate_count = gh_proxy_candidates(req_base.url, candidates, GITHUB_PROXY_MAX_CANDIDATES);
+    bool can_retry = (req_base.method == HTTP_METHOD_GET || req_base.method == HTTP_METHOD_HEAD);
+
+    for (int ci = 0; ci < candidate_count; ci++) {
+        http_request_t req = req_base;
+        uint64_t deadline = req.total_timeout_ms > 0 ? monotonic_ms() + req.total_timeout_ms : 0;
+        resp->error = HTTP_ERR_NONE;
+        bool ok = http_request_ex_internal(&req, cancel, resp, candidates[ci], req.redirect_limit, deadline);
+        bool retry = can_retry && ci + 1 < candidate_count &&
+                     (!ok || resp->status == 403 || resp->status == 429 || resp->status >= 500);
+        if (!retry) return ok;
+        DBG_LOG("http_client: github fallback %d/%d after %s (status=%d error=%s)\n",
+                ci + 1, candidate_count, candidates[ci], resp->status,
+                resp->error ? resp->error : "");
+        http_response_free(resp);
+        resp->error = HTTP_ERR_NONE;
+    }
+    return false;
 }
 
 void http_response_free(http_response_t * resp) {
@@ -739,16 +902,39 @@ bool http_get_to_open_file(const http_file_request_t *request, FILE *file,
         result->error = HTTP_ERR_INVALID_REQUEST;
         return false;
     }
-    file_transfer_t transfer = { .file = file, .request = request, .result = result,
-        .cancel = cancel, .progress = progress, .user = user,
-        .deadline = request->total_timeout_ms ? monotonic_ms() + request->total_timeout_ms : 0 };
-    char current[2048], location[2048];
-    memcpy(current, request->url, strlen(request->url) + 1);
-    for (unsigned hop = 0;; hop++) {
-        if (!file_transfer_active(&transfer)) return false;
-        result->content_type[0] = '\0';
-        if (!file_get_hop(&transfer, current, location, sizeof(location))) return false;
-        if (result->status < 300 || result->status >= 400) return true;
-        if (!file_redirect(&transfer, current, location, hop)) return false;
+    char candidates[GITHUB_PROXY_MAX_CANDIDATES][GITHUB_PROXY_URL_MAX];
+    int candidate_count = gh_proxy_candidates(request->url, candidates, GITHUB_PROXY_MAX_CANDIDATES);
+    off_t start_offset = ftello(file);
+    bool seekable = start_offset >= 0;
+
+    for (int ci = 0; ci < candidate_count; ci++) {
+        if (ci > 0) {
+            if (!seekable) return false;
+            if (fseeko(file, start_offset, SEEK_SET) != 0 || ftruncate(fileno(file), start_offset) != 0)
+                return false;
+            clearerr(file);
+        }
+        memset(result, 0, sizeof(*result));
+        result->error = HTTP_ERR_NONE;
+        file_transfer_t transfer = { .file = file, .request = request, .result = result,
+            .cancel = cancel, .progress = progress, .user = user,
+            .deadline = request->total_timeout_ms ? monotonic_ms() + request->total_timeout_ms : 0 };
+        char current[2048], location[2048];
+        memcpy(current, candidates[ci], strlen(candidates[ci]) + 1);
+        bool ok = true;
+        for (unsigned hop = 0;; hop++) {
+            if (!file_transfer_active(&transfer)) { ok = false; break; }
+            result->content_type[0] = '\0';
+            if (!file_get_hop(&transfer, current, location, sizeof(location))) { ok = false; break; }
+            if (result->status < 300 || result->status >= 400) break;
+            if (!file_redirect(&transfer, current, location, hop)) { ok = false; break; }
+        }
+        bool cancelled = cancel && http_cancel_token_is_cancelled(cancel);
+        bool retry = ok ? (result->status >= 400) : !cancelled;
+        if (!retry || ci + 1 >= candidate_count) return ok;
+        DBG_LOG("http_client: github download fallback %d/%d after %s (status=%d error=%s)\n",
+                ci + 1, candidate_count, candidates[ci], result->status,
+                result->error ? result->error : "");
     }
+    return false;
 }
