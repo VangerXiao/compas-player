@@ -13,8 +13,11 @@ while [ $# -gt 0 ]; do
 done
 [ -d "$BASE" ] && [ -f "$KERNEL" ] && [ -n "$OUT" ] || { echo "usage: $0 --base <tree> --kernel <xImage> --out <name.upt>"; exit 2; }
 
-OUTDIR=/r1fw/out
-NAME="${OUT%.upt}"
+OUTDIR="${UPT_OUTDIR:-/r1fw/out}"
+case "$OUT" in
+    /*) OUTPATH="$OUT"; NAME="$(basename "${OUT%.upt}")" ;;
+    *)  OUTPATH="$OUTDIR/$OUT"; NAME="${OUT%.upt}" ;;
+esac
 ROOTFS="$OUTDIR/rootfs_$NAME.squashfs"
 echo "== base: $BASE"
 echo "== kernel: $KERNEL ($(stat -c%s "$KERNEL") bytes)"
@@ -55,8 +58,8 @@ EOF
 : > ota_v0.ok
 echo "current_version=0" > ../ota_config.in
 cd "$WORK"
-rm -f "$OUTDIR/$OUT"
-mkisofs -quiet -J -r -o "$OUTDIR/$OUT" "$WORK" >/dev/null 2>&1
-echo "== done: $OUTDIR/$OUT"
-ls -l "$OUTDIR/$OUT"
-sha256sum "$OUTDIR/$OUT"
+rm -f "$OUTPATH"
+mkisofs -quiet -J -r -o "$OUTPATH" "$WORK" >/dev/null 2>&1
+echo "== done: $OUTPATH"
+ls -l "$OUTPATH"
+sha256sum "$OUTPATH"

@@ -94,7 +94,11 @@ start)
     # off. Running it from the stock root -- which lives on NAND, not on the
     # card -- is what lets that shutdown finish: a root filesystem loop-mounted
     # from the card cannot be flushed and released on the way down.
-    if [ "$TARGET" = rockbox ]; then
+    # Rockbox, plus gabagoolOS (a Rockbox build) as a second instalment on the
+    # same card. Rockbox looks for its data at <card>/.rockbox, a compile-time
+    # path, so the chosen instalment is presented there with a bind mount:
+    # nothing on the card is renamed or rewritten, and a reboot clears it.
+    case "$TARGET" in rockbox|gabagool)
         if [ -x /usr/bin/bootloader.rb ]; then
             # The launcher creates /data/mnt/sd_0 and mounts the card there.
             # /data is a symlink to /usr/data, which the stock system mounts
@@ -108,13 +112,57 @@ start)
                 fi
             fi
             mkdir -p /usr/data/mnt/sd_0 2>/dev/null
-            log "exec the Rockbox launcher"
+
+            # Mount the card where the launcher expects it, releasing /tmp/sd
+            # first so the device is mounted once. The launcher's own mount then
+            # fails, which it tolerates, and the bind below stays in place.
             umount /tmp/sd 2>/dev/null
+            if ! grep -q ' /usr/data/mnt/sd_0 ' /proc/mounts; then
+                mount -t exfat /dev/mmcblk0p1 /usr/data/mnt/sd_0 2>/dev/null ||
+                mount -t vfat /dev/mmcblk0p1 /usr/data/mnt/sd_0 2>/dev/null ||
+                mount /dev/mmcblk0p1 /usr/data/mnt/sd_0 2>/dev/null
+            fi
+
+            if [ "$TARGET" = gabagool ]; then
+                if [ -d /usr/data/mnt/sd_0/.rockbox-gabagool ]; then
+                    mkdir -p /usr/data/mnt/sd_0/.rockbox 2>/dev/null
+                    if mount --bind /usr/data/mnt/sd_0/.rockbox-gabagool \
+                                      /usr/data/mnt/sd_0/.rockbox 2>/dev/null; then
+                        log "gabagool presented as .rockbox"
+                    else
+                        log "gabagool bind failed; booting the standard Rockbox"
+                    fi
+                else
+                    log "gabagool not installed; booting the standard Rockbox"
+                fi
+            fi
+
+            # A Rockbox build that keeps Bluetooth alive (gabagoolOS does) drops
+            # .rockbox/rb_bt_on.txt. The stock launcher runs /usr/bin/bt_suspend
+            # before the hand-over, which kills the services such a build needs,
+            # so point that path at a no-op for this boot. HiByOS never starts
+            # here, so nothing else depends on the script.
+            if [ -f /usr/data/mnt/sd_0/.rockbox/rb_bt_on.txt ]; then
+                printf '#!/bin/sh\nexit 0\n' > /tmp/bt_suspend_noop 2>/dev/null
+                chmod +x /tmp/bt_suspend_noop 2>/dev/null
+                if mount --bind /tmp/bt_suspend_noop /usr/bin/bt_suspend 2>/dev/null; then
+                    log "bluetooth kept alive (bt_suspend masked)"
+                else
+                    log "bt_suspend mask failed"
+                fi
+                # Rockbox brings Wi-Fi up itself; stop HiBy's stack first, but
+                # leave the radio bound (this device never binds it again).
+                /usr/bin/wifi_down.sh >/dev/null 2>&1 && log "wifi_down.sh ran"
+            fi
+
+            log "exec the Rockbox launcher"
             exec /usr/bin/bootloader.rb
         fi
         log "no Rockbox launcher installed; falling back to CompasOS"
         TARGET=compas
-    fi
+        ;;
+    esac
+
 
     SRC=/tmp/sd/$TARGET/rootfs.squashfs
     if [ ! -f "$SRC" ]; then

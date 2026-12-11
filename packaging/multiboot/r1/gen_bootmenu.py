@@ -10,10 +10,10 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 W, H = 480, 800
-CJK = "C:/Users/Vanger/Documents/deepseek-harness/default-workspace/compas-zh/Chinese.ttf"
-MISANS = "D:/r1fw/work/fonts/misans/MiSans Latin/otf/MiSansLatin-Demibold.otf"
-NOTO = "D:/r1fw/out/NotoSansChinese-Plus.ttf"
-ASSETS = "D:/r1fw/out/bootmenu"
+CJK = "D:/r1fw/tools/chinese.ttf"
+MISANS = "D:/r1fw/tools/fonts/misans/MiSans Latin/otf/MiSansLatin-Demibold.otf"
+NOTO = "D:/r1fw/tools/NotoSansChinese-Plus.ttf"
+ASSETS = "D:/r1fw/evidence/menu-assets-r1"
 OUT = sys.argv[1] if len(sys.argv) > 1 else "."
 
 BG = (12, 14, 18)
@@ -29,6 +29,7 @@ ROWS = [
     ("logo", "compas.png", None, None),
     ("icon", "sonix.png", "SonixOS", "misans"),
     ("logo", "rockbox.png", None, None),
+    ("text", None, "gabagoolOS", "misans"),
 ]
 
 MARGIN = 28
@@ -73,8 +74,12 @@ def frame(selected):
                             fill=SEL_FILL if active else ROW_FILL,
                             outline=SEL_EDGE if active else ROW_EDGE,
                             width=2)
-        art = load(f"{ASSETS}/{asset}")
         mid = y + ROW_H // 2
+        if kind == "text":
+            d.text((MARGIN + 20, mid), label, font=label_font(style, 38),
+                   fill=FG if active else (206, 206, 214), anchor="lm")
+            continue
+        art = load(f"{ASSETS}/{asset}")
         if kind == "icon":
             icon = fit(art, ICON)
             img.paste(icon, (MARGIN + 20, mid - ICON // 2), icon)
