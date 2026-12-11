@@ -1,5 +1,9 @@
-/* Boot menu for the R1: four frames blitted straight to the framebuffer, with
- * the countdown taken from small pre-rendered strips.
+/* Boot menu for the R1: one frame per target, blitted straight to the
+ * framebuffer, plus a countdown bar drawn in code.
+ *
+ * The menu shows no text at all: every row is the system's own logo, and the
+ * remaining time is a bar along the bottom edge. That keeps it language-free --
+ * one image serves every user, with no per-language assets.
  *
  * Runs from the HiByOS boot hook (S20switch) before the system starts, picks a
  * target, and writes it to the path given on the command line. Any failure --
@@ -8,8 +12,8 @@
  *
  *   bootmenu <marker-file> [timeout-seconds]
  *
- * Keys: VOL+ / VOL- move, any other key confirms. The countdown line disappears
- * for good as soon as a key is pressed, so a deliberate choice never times out.
+ * Keys: VOL+ / VOL- move, any other key confirms. The bar disappears for good as
+ * soon as a key is pressed, so a deliberate choice never times out.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -31,16 +35,17 @@
 #define FRAME_BYTES (WIDTH * HEIGHT * 3)
 #define FRAME_DIR "/usr/share/bootmenu"
 
-/* Countdown strip geometry, matching what the renderer emits. */
-#define STRIP_W 120
-#define STRIP_H 44
-#define STRIP_X 156
-#define STRIP_Y 726
-/* The whole bottom line ("自动启动" plus the numbers), blanked on first input. */
-#define LINE_X 24
-#define LINE_Y 720
-#define LINE_W 344
-#define LINE_H 58
+/* The countdown is a thin bar along the bottom edge: it shrinks as time passes,
+ * and the first key press removes it for good, so the menu then waits for the
+ * user. Nothing on screen is written, which is why the menu needs no text and
+ * therefore no language. */
+#define BAR_X 40
+#define BAR_Y 756
+#define BAR_W (WIDTH - 2 * BAR_X)
+#define BAR_H 8
+#define BAR_R 86
+#define BAR_G 170
+#define BAR_B 230
 
 #define BG_R 12
 #define BG_G 14
@@ -81,11 +86,6 @@ static void put_pixel(unsigned x, unsigned y, uint8_t r, uint8_t g, uint8_t b) {
     }
 }
 
-static void fill_rect(int x, int y, int w, int h) {
-    for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++) put_pixel((unsigned)(x + i), (unsigned)(y + j), BG_R, BG_G, BG_B);
-}
-
 static int blit_rgb24(const char * path, int dx, int dy, int w, int h) {
     FILE * f = fopen(path, "rb");
     if (!f) return -1;
@@ -107,10 +107,18 @@ static int draw_frame(int index) {
     return blit_rgb24(path, 0, 0, WIDTH, HEIGHT);
 }
 
-static int draw_countdown(int seconds) {
-    char path[128];
-    snprintf(path, sizeof(path), FRAME_DIR "/count_%d.raw", seconds);
-    return blit_rgb24(path, STRIP_X, STRIP_Y, STRIP_W, STRIP_H);
+/* remaining/total are milliseconds. The whole track is repainted each time, so
+ * a shrinking bar also erases the longer one drawn before it. */
+static void draw_progress(int remaining, int total) {
+    for (int j = 0; j < BAR_H; j++)
+        for (int i = 0; i < BAR_W; i++)
+            put_pixel((unsigned)(BAR_X + i), (unsigned)(BAR_Y + j), BG_R, BG_G, BG_B);
+    if (remaining <= 0 || total <= 0) return;
+    int w = (int)((long)BAR_W * remaining / total);
+    if (w <= 0) return;
+    for (int j = 0; j < BAR_H; j++)
+        for (int i = 0; i < w; i++)
+            put_pixel((unsigned)(BAR_X + i), (unsigned)(BAR_Y + j), BAR_R, BAR_G, BAR_B);
 }
 
 static int open_inputs(int fds[], int cap) {
@@ -217,20 +225,21 @@ int main(int argc, char ** argv) {
 
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
+    int total_ms = timeout * 1000;
     int shown = -1;
     int interacted = 0;
     int confirmed = 0;
 
     while (!confirmed) {
         if (!interacted) {
-            int left = timeout - (int)elapsed_since(&start);
-            if (left < 0) left = 0;
-            if (left != shown) {
-                shown = left;
-                if (left > 0) {
-                    draw_countdown(left);
+            int left_ms = total_ms - (int)(elapsed_since(&start) * 1000.0);
+            if (left_ms < 0) left_ms = 0;
+            if (left_ms != shown) {
+                shown = left_ms;
+                if (left_ms > 0) {
+                    draw_progress(left_ms, total_ms);
                 } else {
-                    fill_rect(LINE_X, LINE_Y, LINE_W, LINE_H);
+                    draw_progress(0, total_ms);
                     break;
                 }
             }
@@ -241,10 +250,9 @@ int main(int argc, char ** argv) {
         if (action == 1 || action == -1) {
             interacted = 1;
             selected = (selected + (action > 0 ? OPTION_COUNT - 1 : 1)) % OPTION_COUNT;
+            /* draw_frame repaints the bar area with the background, so the bar
+             * is gone on the first key press and never comes back. */
             draw_frame(selected);
-            /* Redraw first, then drop the countdown line for good: the choice
-             * is the user's now, and the line must not come back. */
-            fill_rect(LINE_X, LINE_Y, LINE_W, LINE_H);
         }
     }
 

@@ -50,37 +50,44 @@ start)
         exit 0
     fi
 
-    LOG=/tmp/sd/boot_switch.log
+    # Everything this project owns lives under one directory on the card, so the
+    # root stays readable: .Firmware/{boot_target.txt, compas/, sonix/,
+    # rockbox/, gabagool/}. A card written by an older build keeps those files at
+    # the root; both layouts work, the new one wins when it is there.
+    FW=/tmp/sd/.Firmware
+    [ -d "$FW" ] || FW=/tmp/sd
+
+    LOG=$FW/boot_switch.log
 
     # Holding a key while the device starts opens the system menu. Without a
     # key it returns at once (status 3), so a normal boot costs nothing. The
     # menu writes the marker itself.
     if [ -x /usr/bin/bootmenu ]; then
-        /usr/bin/bootmenu /tmp/sd/boot_target.txt 10 >/dev/null 2>&1
+        /usr/bin/bootmenu "$FW/boot_target.txt" 10 >/dev/null 2>&1
         log "bootmenu exit=$?"
     fi
 
-    TARGET=$(tr -d ' \t\r\n' < /tmp/sd/boot_target.txt 2>/dev/null)
+    TARGET=$(tr -d ' \t\r\n' < "$FW/boot_target.txt" 2>/dev/null)
 
     # SonixOS cannot reach the card root from inside its chroot: its data
     # directory is bound over /usr/data, so it leaves a one-shot flag there
     # instead. Promote it to the persistent choice and consume it.
-    if [ -f /tmp/sd/sonix/data/boot_compas ]; then
-        rm -f /tmp/sd/sonix/data/boot_compas
+    if [ -f "$FW/sonix/data/boot_compas" ]; then
+        rm -f "$FW/sonix/data/boot_compas"
         TARGET=compas
-        printf '%s\n' compas > /tmp/sd/boot_target.txt
+        printf '%s\n' compas > "$FW/boot_target.txt"
         log "SonixOS asked for CompasOS"
-    elif [ -f /tmp/sd/sonix/data/boot_stock ]; then
-        rm -f /tmp/sd/sonix/data/boot_stock
+    elif [ -f "$FW/sonix/data/boot_stock" ]; then
+        rm -f "$FW/sonix/data/boot_stock"
         TARGET=stock
-        printf '%s\n' stock > /tmp/sd/boot_target.txt
+        printf '%s\n' stock > "$FW/boot_target.txt"
         log "SonixOS asked for HiByOS"
     fi
 
     log "=== $(date) uptime=$(cat /proc/uptime) target=[$TARGET]"
 
     case "$TARGET" in
-        compas|sonix|rockbox) ;;
+        compas|sonix|rockbox|gabagool) ;;
         *)
             log "no switch requested; staying in HiByOS"
             umount /tmp/sd 2>/dev/null
@@ -88,16 +95,16 @@ start)
             ;;
     esac
 
-    # Rockbox goes through the official launcher, in this very environment.
-    # That launcher mounts the card, copies rockbox.r1 into /tmp (RAM) and hands
-    # it its libraries from the card, then unmounts the card, syncs and powers
-    # off. Running it from the stock root -- which lives on NAND, not on the
-    # card -- is what lets that shutdown finish: a root filesystem loop-mounted
-    # from the card cannot be flushed and released on the way down.
-    # Rockbox, plus gabagoolOS (a Rockbox build) as a second instalment on the
-    # same card. Rockbox looks for its data at <card>/.rockbox, a compile-time
-    # path, so the chosen instalment is presented there with a bind mount:
-    # nothing on the card is renamed or rewritten, and a reboot clears it.
+    # Rockbox goes through the official launcher, in this very environment: it
+    # copies rockbox.r1 into /tmp (RAM) and hands it its libraries from the card.
+    # Running it from the stock root -- which lives on NAND, not on the card --
+    # is what lets the shutdown finish: a root filesystem loop-mounted from the
+    # card cannot be flushed and released on the way down.
+    #
+    # gabagoolOS is a second Rockbox build on the same card. Rockbox looks for
+    # its data at <card>/.rockbox, a compile-time path, so the chosen instalment
+    # is presented there with a bind mount: nothing on the card is renamed or
+    # rewritten, and a reboot clears it.
     case "$TARGET" in rockbox|gabagool)
         if [ -x /usr/bin/bootloader.rb ]; then
             # The launcher creates /data/mnt/sd_0 and mounts the card there.
@@ -113,36 +120,60 @@ start)
             fi
             mkdir -p /usr/data/mnt/sd_0 2>/dev/null
 
-            # Mount the card where the launcher expects it, releasing /tmp/sd
-            # first so the device is mounted once. The launcher's own mount then
-            # fails, which it tolerates, and the bind below stays in place.
-            umount /tmp/sd 2>/dev/null
+            # Mount the card where the launcher expects it as well. /tmp/sd is
+            # kept so the log below survives; this kernel allows the same card to
+            # be mounted twice, and the launcher's own mount then fails, which it
+            # tolerates, leaving the bind in place.
             if ! grep -q ' /usr/data/mnt/sd_0 ' /proc/mounts; then
                 mount -t exfat /dev/mmcblk0p1 /usr/data/mnt/sd_0 2>/dev/null ||
                 mount -t vfat /dev/mmcblk0p1 /usr/data/mnt/sd_0 2>/dev/null ||
                 mount /dev/mmcblk0p1 /usr/data/mnt/sd_0 2>/dev/null
             fi
 
-            if [ "$TARGET" = gabagool ]; then
-                if [ -d /usr/data/mnt/sd_0/.rockbox-gabagool ]; then
-                    mkdir -p /usr/data/mnt/sd_0/.rockbox 2>/dev/null
-                    if mount --bind /usr/data/mnt/sd_0/.rockbox-gabagool \
-                                      /usr/data/mnt/sd_0/.rockbox 2>/dev/null; then
-                        log "gabagool presented as .rockbox"
-                    else
-                        log "gabagool bind failed; booting the standard Rockbox"
-                    fi
+            # Rockbox and gabagoolOS both look for their data at <card>/.rockbox,
+            # a compile-time path. With the .Firmware layout the instalments live
+            # in $FW/rockbox and $FW/gabagool, so the chosen one is presented at
+            # that path with a bind mount; a card from an older build already has
+            # its dirs at the root and needs no bind.
+            RB_DIR=
+            case "$TARGET" in
+                gabagool)
+                    [ -d "$FW/gabagool" ] && RB_DIR="$FW/gabagool"
+                    [ -z "$RB_DIR" ] && [ -d /tmp/sd/.rockbox-gabagool ] &&
+                        RB_DIR=/tmp/sd/.rockbox-gabagool
+                    ;;
+                rockbox)
+                    [ -d "$FW/rockbox" ] && RB_DIR="$FW/rockbox"
+                    ;;
+            esac
+
+            if [ -n "$RB_DIR" ] && [ "$RB_DIR" != /tmp/sd/.rockbox ]; then
+                mkdir -p /usr/data/mnt/sd_0/.rockbox 2>/dev/null
+                if mount --bind "$RB_DIR" /usr/data/mnt/sd_0/.rockbox 2>/dev/null; then
+                    log "instalment bound: $RB_DIR"
                 else
-                    log "gabagool not installed; booting the standard Rockbox"
+                    log "bind failed for $RB_DIR; using the card root"
                 fi
             fi
+            if [ "$TARGET" = gabagool ] && [ -z "$RB_DIR" ]; then
+                log "gabagool not installed; booting the standard Rockbox"
+            fi
 
-            # A Rockbox build that keeps Bluetooth alive (gabagoolOS does) drops
-            # .rockbox/rb_bt_on.txt. The stock launcher runs /usr/bin/bt_suspend
-            # before the hand-over, which kills the services such a build needs,
-            # so point that path at a no-op for this boot. HiByOS never starts
-            # here, so nothing else depends on the script.
-            if [ -f /usr/data/mnt/sd_0/.rockbox/rb_bt_on.txt ]; then
+            # CompasOS writes the marker at the card root when the user picks
+            # "reboot to HiByOS". Point that path at the .Firmware file so the
+            # choice still lands where the next boot looks for it.
+            if [ "$FW" != /tmp/sd ]; then
+                [ -f /tmp/sd/boot_target.txt ] || : > /tmp/sd/boot_target.txt 2>/dev/null
+                mount --bind "$FW/boot_target.txt" /tmp/sd/boot_target.txt 2>/dev/null &&
+                    log "boot_target bound into .Firmware"
+            fi
+
+            # A Rockbox build that keeps Bluetooth alive drops .rockbox/rb_bt_on.txt,
+            # but gabagoolOS only writes it once Bluetooth has been on, so a fresh
+            # install has none. Booting the gabagool target therefore skips the
+            # suspend unconditionally; a plain Rockbox boot still respects the
+            # marker, which leaves the standard build's behaviour untouched.
+            if [ "$TARGET" = gabagool ] || [ -f /usr/data/mnt/sd_0/.rockbox/rb_bt_on.txt ]; then
                 printf '#!/bin/sh\nexit 0\n' > /tmp/bt_suspend_noop 2>/dev/null
                 chmod +x /tmp/bt_suspend_noop 2>/dev/null
                 if mount --bind /tmp/bt_suspend_noop /usr/bin/bt_suspend 2>/dev/null; then
@@ -150,9 +181,63 @@ start)
                 else
                     log "bt_suspend mask failed"
                 fi
+
+                # gabagoolOS drives Bluetooth through BlueZ, but the services it
+                # needs are normally started by S30dbus and S80_bt_init -- both of
+                # which run after the hook has taken over at S20.
+                #
+                # dbus first: bluetoothctl talks to bluetoothd over the system bus,
+                # and dbus-daemon cannot bind its socket until S30dbus has created
+                # /run/dbus. Without it every bluetoothctl call fails and the
+                # startup check waits for a bus that never appears.
+                if [ -x /etc/init.d/S30dbus ]; then
+                    /etc/init.d/S30dbus start >/dev/null 2>&1
+                    sleep 0.5
+                    if pidof dbus-daemon >/dev/null 2>&1; then
+                        log "dbus running"
+                    else
+                        log "dbus NOT running"
+                    fi
+                fi
+
+                # Then bt_init: it powers the radio through rfkill, loads the
+                # Broadcom firmware over /dev/ttyS0 (asynchronously; it sleeps
+                # five seconds itself) and starts bluetoothd, bt-agent and bluealsa.
+                if [ -x /usr/bin/bt_init ]; then
+                    /usr/bin/bt_init > /tmp/bt_init.log 2>&1 &
+                    i=0
+                    while [ ! -e /sys/class/bluetooth/hci0 ] && [ $i -lt 120 ]; do
+                        sleep 0.2
+                        i=$((i+1))
+                    done
+                    if [ -e /sys/class/bluetooth/hci0 ]; then
+                        log "hci0 up after $((i/5))s"
+                    else
+                        log "no hci0 after 24s"
+                    fi
+                    log "bt_init said: [$(tr '\n' '|' < /tmp/bt_init.log 2>/dev/null | cut -c1-300)]"
+                else
+                    log "bt_init missing"
+                fi
+
                 # Rockbox brings Wi-Fi up itself; stop HiBy's stack first, but
                 # leave the radio bound (this device never binds it again).
                 /usr/bin/wifi_down.sh >/dev/null 2>&1 && log "wifi_down.sh ran"
+            fi
+
+            # gabagoolOS is started directly rather than through the launcher:
+            # the launcher always draws its own menu with a countdown before
+            # handing over, and there is nothing to choose when the multi-boot
+            # menu has already decided. The three steps below are exactly what it
+            # does for Rockbox on this device, so nothing else is skipped.
+            if [ "$TARGET" = gabagool ] && [ -f /usr/data/mnt/sd_0/.rockbox/rockbox.r1 ]; then
+                if cp /usr/data/mnt/sd_0/.rockbox/rockbox.r1 /tmp/rockbox.r1 2>/dev/null &&
+                   chmod +x /tmp/rockbox.r1 2>/dev/null; then
+                    log "exec gabagoolOS directly (no launcher menu)"
+                    export LD_LIBRARY_PATH=/usr/data/mnt/sd_0/.rockbox
+                    exec /tmp/rockbox.r1
+                fi
+                log "direct gabagoolOS launch failed; falling back to the launcher"
             fi
 
             log "exec the Rockbox launcher"
@@ -164,7 +249,7 @@ start)
     esac
 
 
-    SRC=/tmp/sd/$TARGET/rootfs.squashfs
+    SRC=$FW/$TARGET/rootfs.squashfs
     if [ ! -f "$SRC" ]; then
         log "missing $SRC; staying in HiByOS"
         umount /tmp/sd 2>/dev/null
@@ -181,8 +266,8 @@ start)
     # Sonix keeps its settings in sonix/data on the card; CompasOS uses the
     # internal UBI volume, which its own init mounts once it is running.
     if [ "$TARGET" = sonix ]; then
-        mkdir -p /tmp/sd/sonix/data 2>/dev/null
-        if mount --bind /tmp/sd/sonix/data /tmp/target/usr/data 2>/dev/null; then
+        mkdir -p "$FW/sonix/data" 2>/dev/null
+        if mount --bind "$FW/sonix/data" /tmp/target/usr/data 2>/dev/null; then
             log "sonix data bound to the card"
         else
             log "sonix data bind failed"
