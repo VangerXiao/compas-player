@@ -1,9 +1,10 @@
 #!/bin/sh
 # Multi-boot selector, HiByOS side.
 #
-# The card decides where to go: /boot_target.txt holding "compas", "sonix" or
-# "rockbox" starts that system; anything else (or no card, or a missing image)
-# leaves HiByOS to start normally, so pulling the card is always a way back.
+# The card decides where to go: .Firmware/boot_target.txt holding "compas",
+# "sonix", "rockbox", "gabagool" or "shelf" (the local launcher prototype)
+# starts that system; anything else (or no card, or a missing image) leaves
+# HiByOS to start normally, so pulling the card is always a way back.
 #
 # Holding a key while the device starts opens the menu, which writes the same
 # marker. Runs before S21mount_ubifs, and takes /dev, /proc and /sys with it
@@ -87,7 +88,7 @@ start)
     log "=== $(date) uptime=$(cat /proc/uptime) target=[$TARGET]"
 
     case "$TARGET" in
-        compas|sonix|rockbox|gabagool) ;;
+        compas|sonix|rockbox|gabagool|shelf) ;;
         *)
             log "no switch requested; staying in HiByOS"
             umount /tmp/sd 2>/dev/null
@@ -271,6 +272,26 @@ start)
             log "sonix data bound to the card"
         else
             log "sonix data bind failed"
+        fi
+    fi
+
+    # Shelf (the local launcher prototype) keeps its whole filesystem on the
+    # card: the binary, fonts, icons and the installed app folders. Binding the
+    # directory over /opt/shelf means replacing any of those needs no reflash.
+    # The boot marker is bound too, so Shelf can hand the next boot back to
+    # HiByOS from its own power menu.
+    if [ "$TARGET" = shelf ]; then
+        mkdir -p "$FW/shelf/apps" 2>/dev/null
+        if mount --bind "$FW/shelf" /tmp/target/opt/shelf 2>/dev/null; then
+            log "shelf bound to the card"
+        else
+            log "shelf bind failed"
+        fi
+        [ -f "$FW/boot_target.txt" ] || : > "$FW/boot_target.txt"
+        if mount --bind "$FW/boot_target.txt" /tmp/target/boot_target.txt 2>/dev/null; then
+            log "boot marker bound for shelf"
+        else
+            log "shelf boot marker bind failed"
         fi
     fi
 

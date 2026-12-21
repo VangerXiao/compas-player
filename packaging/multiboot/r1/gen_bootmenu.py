@@ -14,6 +14,7 @@ Marks are supplied from outside the repository (they belong to their projects):
     <dir>/sonix.png      SonixOS icon
     <dir>/rockbox.png    Rockbox wordmark
     <dir>/gabagool.png   gabagoolOS wordmark
+    <dir>/shelf.png      Shelf wordmark
 """
 import os
 import sys
@@ -36,18 +37,19 @@ ACCENT = (86, 170, 230)
 
 # (asset, height) -- icons keep a square look, wordmarks stay thin.
 ROWS = [
-    ("hiby.png", 76),
-    ("compas.png", 40),
-    ("sonix.png", 76),
-    ("rockbox.png", 38),
-    ("gabagool.png", 40),
+    ("hiby.png", 64),
+    ("compas.png", 34),
+    ("sonix.png", 64),
+    ("rockbox.png", 32),
+    ("gabagool.png", 34),
+    ("shelf.png", 34),
 ]
 
 MARGIN = 26
-ROW_H = 116
-ROW_GAP = 14
-TOP = 80
-RADIUS = 14
+ROW_H = 100
+ROW_GAP = 10
+TOP = 70
+RADIUS = 12
 
 
 def fit(img, height):
@@ -76,8 +78,8 @@ def frame(selected):
         # A short accent bar on the selected row, so the choice reads at a glance
         # even when the mark happens to be mostly dark.
         if active:
-            d.rounded_rectangle([MARGIN + 8, y + ROW_H // 2 - 20,
-                                 MARGIN + 12, y + ROW_H // 2 + 20],
+            d.rounded_rectangle([MARGIN + 8, y + ROW_H // 2 - 16,
+                                 MARGIN + 12, y + ROW_H // 2 + 16],
                                 radius=2, fill=ACCENT)
     return img
 

@@ -51,7 +51,7 @@
 #define BG_G 14
 #define BG_B 18
 
-static const char * const TARGETS[] = { "stock", "compas", "sonix", "rockbox", "gabagool" };
+static const char * const TARGETS[] = { "stock", "compas", "sonix", "rockbox", "gabagool", "shelf" };
 #define OPTION_COUNT (int)(sizeof(TARGETS) / sizeof(TARGETS[0]))
 
 static int fb_fd = -1;
