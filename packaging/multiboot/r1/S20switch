@@ -266,12 +266,32 @@ start)
 
     # Sonix keeps its settings in sonix/data on the card; CompasOS uses the
     # internal UBI volume, which its own init mounts once it is running.
+    #
+    # Do not bind the exFAT card directory directly over /usr/data: exFAT
+    # cannot hold Unix domain sockets, which breaks Sonix's DLNA socket
+    # (/data/dmr_streamer). Mount a socket-capable tmpfs at /usr/data and
+    # bind the existing card entries into it so settings still persist.
     if [ "$TARGET" = sonix ]; then
-        mkdir -p "$FW/sonix/data" 2>/dev/null
-        if mount --bind "$FW/sonix/data" /tmp/target/usr/data 2>/dev/null; then
-            log "sonix data bound to the card"
+        mkdir -p "$FW/sonix/data" /tmp/target/usr/data 2>/dev/null
+        if mount -t tmpfs -o mode=0755,size=32m tmpfs /tmp/target/usr/data 2>/dev/null; then
+            for e in "$FW/sonix/data"/* "$FW/sonix/data"/.[!.]*; do
+                [ -e "$e" ] || continue
+                n=${e##*/}
+                if [ -d "$e" ]; then
+                    mkdir -p "/tmp/target/usr/data/$n" 2>/dev/null
+                else
+                    : > "/tmp/target/usr/data/$n" 2>/dev/null
+                fi
+                mount --bind "$e" "/tmp/target/usr/data/$n" 2>/dev/null ||
+                    log "sonix data bind $n failed"
+            done
+            log "sonix data tmpfs mounted with card entries"
         else
-            log "sonix data bind failed"
+            if mount --bind "$FW/sonix/data" /tmp/target/usr/data 2>/dev/null; then
+                log "sonix data bound to the card (tmpfs unavailable)"
+            else
+                log "sonix data bind failed"
+            fi
         fi
     fi
 
