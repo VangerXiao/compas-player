@@ -5,6 +5,8 @@
 #include "../../core/files/file_integrity.h"
 #include "../../core/system/logging/debug_log.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,9 +21,16 @@
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/prctl.h>
+#include <time.h>
 
 /* Unix domain socket where dmrd expects its playback companion to listen. */
 #define DMR_STREAMER_SOCKET_PATH "/data/dmr_streamer"
+/* The other direction: dmrd listens here and the companion reports transport
+ * state and position on it. */
+#define DMR_CONTROL_SOCKET_PATH "/data/dmr_control"
+#define CONTROL_OUTBOX 8
+#define HEARTBEAT_TICK_MS 100
+#define POSITION_EVERY_MS 1000
 
 /* Temporary download directory and file path on the SD card. Uses a dot-prefixed
  * directory so recursive library scans ignore it. */
@@ -60,11 +69,143 @@ static char last_produced_path[512] = {0}; /* Superseded on the next successful 
 /* Guarded by dlna_mutex. Updated via dlna_control_notify_status(). */
 static bool status_playing = false;
 static bool status_paused = false;
+static double progress_position = 0.0;
+static double progress_duration = 0.0;
+static bool cast_session_active = false;
 
-/* Optimistic playback state flag set upon receiving play@ to immediately report
- * PLAYING to controller queries while the track downloads in the background.
- * Cleared once real playback starts or stop is requested. */
+/* Set when play@ starts a download; cleared once real playback starts or stop is
+ * requested. Kept for diagnostics only -- dmrd owns its transport state and is
+ * driven by /data/dmr_control messages, not by state@ replies. */
 static bool cast_intent_playing = false;
+
+static atomic_bool pause_requested = false;
+static atomic_bool resume_requested = false;
+
+/* Worker that drains the dmrd control outbox and sends the once-a-second
+ * set_position@<pos>@<dur> heartbeat. dmrd does not accept these from the UI
+ * thread without risking a blocked connect(), so they go through a worker. */
+static pthread_t control_thread;
+static bool control_thread_started = false;
+static atomic_bool control_running = false;
+static pthread_mutex_t control_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char control_outbox[CONTROL_OUTBOX][64];
+static int control_outbox_head = 0;
+static int control_outbox_count = 0;
+
+static int connect_with_timeout(int fd, const struct sockaddr * addr, socklen_t len, int timeout_ms) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        return connect(fd, addr, len);
+
+    int rc = connect(fd, addr, len);
+    if (rc < 0 && errno == EINPROGRESS) {
+        struct pollfd p = { .fd = fd, .events = POLLOUT };
+        rc = poll(&p, 1, timeout_ms);
+        if (rc <= 0) {
+            fcntl(fd, F_SETFL, flags);
+            return -1;
+        }
+        int err = 0;
+        socklen_t errlen = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen) < 0 || err != 0) {
+            fcntl(fd, F_SETFL, flags);
+            return -1;
+        }
+        rc = 0;
+    }
+    fcntl(fd, F_SETFL, flags);
+    return rc;
+}
+
+/* Connect, send one NUL-terminated message, close. dmrd parses C strings and
+ * speaks one message per connection, like the stock firmware. */
+static void control_send(const char * message) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", DMR_CONTROL_SOCKET_PATH);
+
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    if (connect_with_timeout(fd, (struct sockaddr *) &addr, sizeof(addr), 1000) == 0) {
+        ssize_t ignored = send(fd, message, strlen(message) + 1, MSG_NOSIGNAL);
+        (void) ignored;
+    }
+    close(fd);
+}
+
+static void control_post(const char * message) {
+    pthread_mutex_lock(&control_mutex);
+    if (control_outbox_count == CONTROL_OUTBOX) {
+        control_outbox_head = (control_outbox_head + 1) % CONTROL_OUTBOX;
+        control_outbox_count--;
+    }
+    snprintf(control_outbox[(control_outbox_head + control_outbox_count) % CONTROL_OUTBOX],
+             sizeof(control_outbox[0]), "%s", message);
+    control_outbox_count++;
+    pthread_mutex_unlock(&control_mutex);
+}
+
+static void control_flush(void) {
+    for (;;) {
+        char message[64];
+        pthread_mutex_lock(&control_mutex);
+        bool have = control_outbox_count > 0;
+        if (have) {
+            snprintf(message, sizeof(message), "%s", control_outbox[control_outbox_head]);
+            control_outbox_head = (control_outbox_head + 1) % CONTROL_OUTBOX;
+            control_outbox_count--;
+        }
+        pthread_mutex_unlock(&control_mutex);
+        if (!have) return;
+        control_send(message);
+    }
+}
+
+static void * control_thread_func(void * arg) {
+    (void) arg;
+    (void) prctl(PR_SET_NAME, "dlna-ctl");
+    int last_pos = -1;
+    int ticks = 0;
+    while (atomic_load_explicit(&control_running, memory_order_acquire)) {
+        usleep(HEARTBEAT_TICK_MS * 1000);
+        if (!atomic_load_explicit(&control_running, memory_order_acquire)) break;
+        control_flush();
+        if (++ticks < POSITION_EVERY_MS / HEARTBEAT_TICK_MS) continue;
+        ticks = 0;
+
+        bool active, playing;
+        int pos, dur;
+        pthread_mutex_lock(&dlna_mutex);
+        active = cast_session_active;
+        playing = status_playing || status_paused;
+        pos = (int) (progress_position + 0.5);
+        dur = (int) (progress_duration + 0.5);
+        pthread_mutex_unlock(&dlna_mutex);
+
+        if (!active || !playing) {
+            last_pos = -1;
+            continue;
+        }
+        if (pos == last_pos) continue;
+        last_pos = pos;
+        char message[64];
+        snprintf(message, sizeof(message), "set_position@%d@%d", pos, dur);
+        control_send(message);
+    }
+    return NULL;
+}
+
+/* dmrd reads replies as C strings, so include the terminating NUL. */
+static void reply_text(int cfd, const char * text) {
+    ssize_t ignored = send(cfd, text, strlen(text) + 1, MSG_NOSIGNAL);
+    (void) ignored;
+}
 
 /* Metadata is display-only: keep a terminated prefix when the controller
  * sends more than the field holds. A URI is fetched, so an overflowing one
@@ -183,14 +324,19 @@ static void handle_play(void) {
     snprintf(req->title, sizeof(req->title), "%s", pending_title);
     snprintf(req->artist, sizeof(req->artist), "%s", pending_artist);
     snprintf(req->album, sizeof(req->album), "%s", pending_album);
-    pthread_mutex_unlock(&dlna_mutex);
-
-    if (req->uri[0] == '\0') {
+    bool have_uri = req->uri[0] != '\0';
+    if (have_uri) {
+        /* Consume the URL: a later play without a new set_uri is a resume,
+         * not a second download. */
+        pending_uri[0] = '\0';
+    }
+    if (!have_uri) {
+        pthread_mutex_unlock(&dlna_mutex);
         free(req);
+        atomic_store_explicit(&resume_requested, true, memory_order_release);
         return;
     }
-
-    pthread_mutex_lock(&dlna_mutex);
+    cast_session_active = true;
     cast_intent_playing = true;
     req->generation = ++dlna_download_generation;
     pthread_mutex_unlock(&dlna_mutex);
@@ -214,23 +360,24 @@ static void handle_connection(int cfd) {
     DBG_LOG("dlna_control: recv '%.100s'\n", (const char *) buf);
 
     if ((size_t) n >= 10 && memcmp(buf, "get_volume", 10) == 0) {
-        /* Reply to get_volume with nominal full volume. */
-        const char * reply = "100";
-        write(cfd, reply, strlen(reply));
+        reply_text(cfd, "100");
     } else if ((size_t) n >= 8 && memcmp(buf, "get_mute", 8) == 0) {
-        const char * reply = "0";
-        write(cfd, reply, strlen(reply));
-    } else if ((size_t) n >= 6 && memcmp(buf, "state@", 6) == 0) {
-        /* Report transport state (PLAYING, PAUSED_PLAYBACK, or STOPPED). */
+        reply_text(cfd, "0");
+    } else if ((size_t) n >= 15 && memcmp(buf, "get_position_info", 15) == 0) {
+        int pos, dur;
         pthread_mutex_lock(&dlna_mutex);
-        const char * reply = (status_playing || cast_intent_playing) ? "PLAYING"
-                              : status_paused                         ? "PAUSED_PLAYBACK"
-                                                                       : "STOPPED";
+        pos = (int) (progress_position + 0.5);
+        dur = (int) (progress_duration + 0.5);
         pthread_mutex_unlock(&dlna_mutex);
-        DBG_LOG("dlna_control: replying to state@ with '%s'\n", reply);
-        write(cfd, reply, strlen(reply));
+        char answer[32];
+        snprintf(answer, sizeof(answer), "%d@%d", pos, dur);
+        reply_text(cfd, answer);
+    } else if ((size_t) n >= 6 && memcmp(buf, "state@", 6) == 0) {
+        /* dmrd keeps its own transport state; the stock companion does not
+         * answer state@. Replying here desynchronises dmrd's command socket. */
     } else if ((size_t) n > 8 && memcmp(buf, "set_uri:", 8) == 0) {
         pthread_mutex_lock(&dlna_mutex);
+        cast_session_active = false;
         if (!copy_exact_text(pending_uri, sizeof(pending_uri), (const char *) buf + 8))
             pending_uri[0] = '\0';
         pthread_mutex_unlock(&dlna_mutex);
@@ -242,18 +389,26 @@ static void handle_connection(int cfd) {
         pthread_mutex_lock(&dlna_mutex);
         copy_display_text(pending_artist, sizeof(pending_artist), (const char *) buf + 16);
         pthread_mutex_unlock(&dlna_mutex);
+    } else if ((size_t) n > 18 && memcmp(buf, "set_meta:creator:", 17) == 0) {
+        pthread_mutex_lock(&dlna_mutex);
+        copy_display_text(pending_artist, sizeof(pending_artist), (const char *) buf + 17);
+        pthread_mutex_unlock(&dlna_mutex);
     } else if ((size_t) n > 16 && memcmp(buf, "set_meta:album:", 15) == 0) {
         pthread_mutex_lock(&dlna_mutex);
         copy_display_text(pending_album, sizeof(pending_album), (const char *) buf + 15);
         pthread_mutex_unlock(&dlna_mutex);
     } else if ((size_t) n >= 5 && memcmp(buf, "play@", 5) == 0) {
         handle_play();
+    } else if ((size_t) n >= 5 && memcmp(buf, "pause", 5) == 0) {
+        atomic_store_explicit(&pause_requested, true, memory_order_release);
     } else if ((size_t) n >= 4 && memcmp(buf, "stop", 4) == 0) {
         pthread_mutex_lock(&dlna_mutex);
         cast_intent_playing = false;
+        cast_session_active = false;
         ++dlna_download_generation;
         track_ready = false;
         pthread_mutex_unlock(&dlna_mutex);
+        control_post("stop");
         atomic_store_explicit(&stop_requested, true, memory_order_release); /* Consumed by LVGL/main thread */
     }
     /* Other commands are ignored without reply. */
@@ -307,9 +462,9 @@ void dlna_control_start(void) {
         return;
     }
 
-    char * dmrd_argv[] = { (char *) "/usr/bin/dmrd", NULL };
-    subprocess_spawn_daemon(dmrd_argv);
-
+    /* Listen before dmrd starts: dmrd is the side that connects to
+     * /data/dmr_streamer, and a socket that does not exist yet leaves dmrd
+     * announcing itself on the network while playing nothing. */
     unlink(DMR_STREAMER_SOCKET_PATH);
 
     listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -331,7 +486,7 @@ void dlna_control_start(void) {
     }
     chmod(DMR_STREAMER_SOCKET_PATH, 0777); /* Allow dmrd process to connect */
 
-    if (listen(listen_fd, 4) < 0) {
+    if (listen(listen_fd, 8) < 0) {
         close(listen_fd);
         listen_fd = -1;
         pthread_mutex_unlock(&listener_mutex);
@@ -340,12 +495,30 @@ void dlna_control_start(void) {
 
     atomic_store_explicit(&running, true, memory_order_release);
     atomic_store_explicit(&stop_requested, false, memory_order_release);
+    atomic_store_explicit(&pause_requested, false, memory_order_release);
+    atomic_store_explicit(&resume_requested, false, memory_order_release);
     if (pthread_create(&listener_thread, NULL, listener_thread_func, NULL) != 0) {
         atomic_store_explicit(&running, false, memory_order_release);
         close(listen_fd);
         listen_fd = -1;
+        pthread_mutex_unlock(&listener_mutex);
+        return;
     }
+
+    pthread_mutex_lock(&control_mutex);
+    control_outbox_head = 0;
+    control_outbox_count = 0;
+    pthread_mutex_unlock(&control_mutex);
+    atomic_store_explicit(&control_running, true, memory_order_release);
+    control_thread_started = pthread_create(&control_thread, NULL, control_thread_func, NULL) == 0;
+    if (!control_thread_started)
+        atomic_store_explicit(&control_running, false, memory_order_release);
+
     pthread_mutex_unlock(&listener_mutex);
+
+    /* Only now is it safe to start dmrd, with the companion socket serving. */
+    char * dmrd_argv[] = { (char *) "/usr/bin/dmrd", NULL };
+    subprocess_spawn_daemon(dmrd_argv);
 }
 
 void dlna_control_stop(void) {
@@ -357,7 +530,14 @@ void dlna_control_stop(void) {
 
     pthread_mutex_lock(&dlna_mutex);
     ++dlna_download_generation;
+    cast_session_active = false;
     pthread_mutex_unlock(&dlna_mutex);
+
+    atomic_store_explicit(&control_running, false, memory_order_release);
+    if (control_thread_started) {
+        pthread_join(control_thread, NULL);
+        control_thread_started = false;
+    }
 
     atomic_store_explicit(&running, false, memory_order_release);
     int stopped_listen_fd = listen_fd;
@@ -399,13 +579,48 @@ bool dlna_control_consume_stop_requested(void) {
     return atomic_exchange_explicit(&stop_requested, false, memory_order_acq_rel);
 }
 
-void dlna_control_notify_status(bool playing, bool paused) {
+bool dlna_control_consume_pause_requested(void) {
+    return atomic_exchange_explicit(&pause_requested, false, memory_order_acq_rel);
+}
+
+bool dlna_control_consume_resume_requested(void) {
+    return atomic_exchange_explicit(&resume_requested, false, memory_order_acq_rel);
+}
+
+void dlna_control_notify_status(bool playing, bool paused,
+                                double position_seconds, double duration_seconds) {
+    bool was_playing, was_paused, session;
     pthread_mutex_lock(&dlna_mutex);
+    was_playing = status_playing;
+    was_paused = status_paused;
     status_playing = playing;
     status_paused = paused;
+    if (position_seconds >= 0.0) progress_position = position_seconds;
+    if (duration_seconds > 0.0) progress_duration = duration_seconds;
     if (playing) {
         /* Real playback started; clear optimistic intent flag. */
         cast_intent_playing = false;
     }
+    session = cast_session_active;
     pthread_mutex_unlock(&dlna_mutex);
+    if (!session) return;
+
+    if (playing && !was_playing) {
+        control_post("play");
+    } else if (!playing && was_playing) {
+        /* Near the end, some decoder paths flip the audio to paused rather than
+         * playing=0/paused=0. Treat either as the track ending; a pause in the
+         * middle must remain a pause. */
+        bool at_end = duration_seconds > 0.0 && position_seconds >= duration_seconds - 0.75;
+        if (paused && !at_end) {
+            control_post("pause");
+        } else {
+            /* Natural end of the cast track: tell dmrd so it advances the queue,
+             * but do not send "stop", which a controller reads as a user stop. */
+            control_post("play_finish");
+            pthread_mutex_lock(&dlna_mutex);
+            cast_session_active = false;
+            pthread_mutex_unlock(&dlna_mutex);
+        }
+    }
 }

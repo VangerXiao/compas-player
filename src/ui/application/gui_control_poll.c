@@ -221,12 +221,26 @@ static void poll_dlna_control(void) {
         clear_player_source(); /* cast from another device -- no on-device list to go back to */
         on_file_selected(playlist, 1, 0);
     }
+    if (dlna_control_consume_pause_requested()) {
+        if (audio_is_playing()) {
+            audio_toggle_pause();
+            set_play_button_state(false);
+        }
+    }
+    if (dlna_control_consume_resume_requested()) {
+        if (audio_is_paused()) {
+            audio_toggle_pause();
+            set_play_button_state(true);
+        }
+    }
     if (dlna_control_consume_stop_requested()) {
         audio_stop();
         set_play_button_state(false);
         plugin_manager_notify_stopped();
     }
-    dlna_control_notify_status(audio_is_playing(), audio_is_paused());
+    dlna_control_notify_status(audio_is_playing(), audio_is_paused(),
+                               audio_get_position_seconds(),
+                               audio_get_duration_seconds());
 }
 
 static void poll_hardware_status(void) {

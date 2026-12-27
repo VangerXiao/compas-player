@@ -36,9 +36,16 @@ bool dlna_control_consume_ready_track(char * out_path, size_t path_size,
  * was relayed from the DLNA controller. */
 bool dlna_control_consume_stop_requested(void);
 
-/* Push the current playback state so GET state@ queries report the active
- * transport state to the DLNA controller. Call once per tick from
- * update_timer_cb. */
-void dlna_control_notify_status(bool playing, bool paused);
+/* Push the current playback state and progress. dmrd keeps its own transport
+ * state; this side reports play/pause/stop and set_position@<pos>@<dur> over
+ * /data/dmr_control so the controller sees real progress. Call once per tick
+ * from update_timer_cb. */
+void dlna_control_notify_status(bool playing, bool paused,
+                                double position_seconds, double duration_seconds);
+
+/* Poll from the LVGL/main thread only. Consume a pause/resume request relayed
+ * from the DLNA controller. */
+bool dlna_control_consume_pause_requested(void);
+bool dlna_control_consume_resume_requested(void);
 
 #endif /* DLNA_CONTROL_H */
