@@ -171,6 +171,25 @@ start)
                 log "gabagool not installed; booting the standard Rockbox"
             fi
 
+            # GabagoolOS 1.6.6+ offers to replace the running boot menu when it
+            # finds .rockbox/bootmenu/bootmenu-check.txt ("ask everyone"). Our
+            # multiboot bootmenu owns the boot menu and cannot be replaced, so
+            # hide that directory from the app. Update zips may still stage the
+            # files on the card; they are invisible for this boot and never
+            # offered. Nothing in Gabagool is modified.
+            if [ "$TARGET" = gabagool ]; then
+                mkdir -p /tmp/gb_bootmenu_hidden /usr/data/mnt/sd_0/.rockbox 2>/dev/null
+                if [ -d /usr/data/mnt/sd_0/.rockbox/bootmenu ]; then
+                    if mount --bind /tmp/gb_bootmenu_hidden /usr/data/mnt/sd_0/.rockbox/bootmenu 2>/dev/null; then
+                        log "gabagool boot-menu prompt hidden"
+                    else
+                        log "gabagool boot-menu hide failed"
+                    fi
+                else
+                    log "gabagool boot-menu dir absent; no prompt"
+                fi
+            fi
+
             # A Rockbox build that keeps Bluetooth alive drops .rockbox/rb_bt_on.txt,
             # but gabagoolOS only writes it once Bluetooth has been on, so a fresh
             # install has none. Booting the gabagool target therefore skips the
