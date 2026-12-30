@@ -94,6 +94,13 @@ static void screen_restore_now(int saved) {
     (void) write(fd, text, (size_t) len);
     close(fd);
 }
+
+/* Darken once and remember the original value; later calls see 0 and keep the
+ * saved value so a failed reboot can still restore the panel. */
+static void screen_black_for_reboot(void) {
+    int saved = screen_black_now();
+    if (saved > 0) saved_brightness = saved;
+}
 #endif
 
 bool idle_shutdown_reboot_handoff(void) {
@@ -104,8 +111,10 @@ bool idle_shutdown_reboot_handoff(void) {
      * bootloader re-initialises it, and the supervisor's card release adds a few
      * seconds on top, so without this the user stares at a frozen UI and reads
      * it as a hang. Written straight to sysfs: the backlight API only queues the
-     * brightness for a worker thread that never runs here. */
-    saved_brightness = screen_black_now();
+     * brightness for a worker thread that never runs here. The card-rooted
+     * reboot path may already have darkened the screen while asynchronous
+     * persistence runs; keep the originally saved value in that case. */
+    screen_black_for_reboot();
     bt_control_debug_capture_release(true); /* the supervisor unmounts the card next */
     /* Let the supervisor release the SD card before restarting it. The
      * supervisor recognizes this status as a requested reboot. */
@@ -239,11 +248,26 @@ static void shutdown_poll(lv_timer_t *timer) {
     gui_network_usb_dac_power_off_failed(); /* the process is still running */
     lv_timer_delete(timer);
     shutdown_timer = NULL;
+    /* Card-rooted normal reboot: the screen has been dark since the request.
+     * If a save step timed out or failed, still finish the reboot instead of
+     * leaving the user on a black screen with no way forward. */
+    if (shutdown_work.action == 1 && reboot_root_is_loop_backed() &&
+        !atomic_load(&shutdown_work.committed)) {
+        (void)idle_shutdown_reboot_handoff();
+    }
 }
 
 static bool shutdown_request(int action) {
     if (action != 4 && firmware_update_busy()) return false;
     if (shutdown_timer) return true;
+    /* Multi-boot card root: go dark immediately so the user does not stare at
+     * a frozen current screen while the asynchronous persistence pipeline
+     * (queue, history, ratings, tagcache, settings) runs. The pipeline keeps
+     * running normally; shutdown_poll forces a best-effort reboot after it
+     * finishes or times out. */
+    if (action == 1 && reboot_root_is_loop_backed()) {
+        screen_black_for_reboot();
+    }
     if (audio_is_playing() || audio_is_paused())
         current_settings.last_position = audio_get_resume_position_seconds();
     shutdown_work.running = shutdown_work.notified = shutdown_work.settings_started = false;

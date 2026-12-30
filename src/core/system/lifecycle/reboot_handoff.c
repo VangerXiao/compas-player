@@ -30,7 +30,7 @@ static bool init_is_busybox(void) {
  * many seconds during which the UI just sits there. Reboot directly instead;
  * the root is mounted read-only and sd_fsck tidies the card on the next mount.
  */
-static bool root_is_loop_backed(void) {
+bool reboot_root_is_loop_backed(void) {
     FILE * mounts = fopen("/proc/mounts", "r");
     if (!mounts) return false;
     bool loop = false;
@@ -73,7 +73,7 @@ reboot_handoff_result_t reboot_request_orderly_shutdown(void (*before_request)(v
     errno = ENOSYS;
     return REBOOT_HANDOFF_UNAVAILABLE;
 #else
-    if (root_is_loop_backed()) {
+    if (reboot_root_is_loop_backed()) {
         /* Card-rooted: asking init to shut down would stall for seconds. */
         errno = ENOSYS;
         return REBOOT_HANDOFF_UNAVAILABLE;
