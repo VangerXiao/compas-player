@@ -60,6 +60,16 @@ start)
 
     LOG=$FW/boot_switch.log
 
+    # CompasOS always writes the card root boot_target.txt (it only sees the
+    # card mounted at /usr/data/mnt/sd_0).  With the .Firmware/ layout the
+    # selector reads $FW/boot_target.txt, so present the same file at the card
+    # root for every target, not only Rockbox.
+    if [ "$FW" != /tmp/sd ]; then
+        [ -f /tmp/sd/boot_target.txt ] || : > /tmp/sd/boot_target.txt 2>/dev/null
+        mount --bind "$FW/boot_target.txt" /tmp/sd/boot_target.txt 2>/dev/null &&
+            log "boot_target bound at card root"
+    fi
+
     # Holding a key while the device starts opens the system menu. Without a
     # key it returns at once (status 3), so a normal boot costs nothing. The
     # menu writes the marker itself.
@@ -73,12 +83,14 @@ start)
     # SonixOS cannot reach the card root from inside its chroot: its data
     # directory is bound over /usr/data, so it leaves a one-shot flag there
     # instead. Promote it to the persistent choice and consume it.
-    if [ -f "$FW/sonix/data/boot_compas" ]; then
+    # Only a non-empty flag is a request; the sonix data tmpfs pre-creates
+    # empty files so they can be bound and written through to the card.
+    if [ -s "$FW/sonix/data/boot_compas" ]; then
         rm -f "$FW/sonix/data/boot_compas"
         TARGET=compas
         printf '%s\n' compas > "$FW/boot_target.txt"
         log "SonixOS asked for CompasOS"
-    elif [ -f "$FW/sonix/data/boot_stock" ]; then
+    elif [ -s "$FW/sonix/data/boot_stock" ]; then
         rm -f "$FW/sonix/data/boot_stock"
         TARGET=stock
         printf '%s\n' stock > "$FW/boot_target.txt"
@@ -161,14 +173,6 @@ start)
             fi
 
             # CompasOS writes the marker at the card root when the user picks
-            # "reboot to HiByOS". Point that path at the .Firmware file so the
-            # choice still lands where the next boot looks for it.
-            if [ "$FW" != /tmp/sd ]; then
-                [ -f /tmp/sd/boot_target.txt ] || : > /tmp/sd/boot_target.txt 2>/dev/null
-                mount --bind "$FW/boot_target.txt" /tmp/sd/boot_target.txt 2>/dev/null &&
-                    log "boot_target bound into .Firmware"
-            fi
-
             # A Rockbox build that keeps Bluetooth alive drops .rockbox/rb_bt_on.txt,
             # but gabagoolOS only writes it once Bluetooth has been on, so a fresh
             # install has none. Booting the gabagool target therefore skips the
@@ -273,6 +277,11 @@ start)
     # bind the existing card entries into it so settings still persist.
     if [ "$TARGET" = sonix ]; then
         mkdir -p "$FW/sonix/data" /tmp/target/usr/data 2>/dev/null
+        # Ensure the hand-over flags exist as card files so the tmpfs bind loop
+        # below can bind them; Sonix writes through the bind to the card.
+        for m in boot_compas boot_stock; do
+            [ -e "$FW/sonix/data/$m" ] || : > "$FW/sonix/data/$m" 2>/dev/null
+        done
         if mount -t tmpfs -o mode=0755,size=32m tmpfs /tmp/target/usr/data 2>/dev/null; then
             for e in "$FW/sonix/data"/* "$FW/sonix/data"/.[!.]*; do
                 [ -e "$e" ] || continue
