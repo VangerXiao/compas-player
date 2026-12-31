@@ -567,7 +567,11 @@ static void * download_worker(void * arg) {
 
 static void reboot_after_install(void) {
 #ifndef HOST_BUILD
-    idle_shutdown_reboot_now();
+    /* The install worker is not the LVGL thread: idle_shutdown_reboot_now()
+     * only queues a timer on the UI loop, so calling it here left the new
+     * image installed but the device still running. Use the worker-safe
+     * handoff: it exits for the loader (which reboots) or syncs and reboots. */
+    (void) idle_shutdown_reboot_handoff();
 #endif
 }
 

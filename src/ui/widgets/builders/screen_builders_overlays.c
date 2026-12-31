@@ -399,6 +399,7 @@ static lv_obj_t * popup_label(lv_obj_t * parent, const char * text, lv_label_lon
 
 lv_obj_t * add_popup_action_row(lv_obj_t * popup, const char * text, lv_color_t color,
                                 lv_event_cb_t cb, void * user_data) {
+    if (!text) return NULL;
     lv_obj_t * row = lv_obj_create(popup);
     style_popup_action_row(row);
     if (popup_text_is_cancel(text)) style_popup_action_separator(row);
@@ -488,7 +489,8 @@ lv_obj_t * build_confirm_popup_with_labels(const char * title_text, lv_label_lon
     if (out_confirm_label) *out_confirm_label = lv_obj_get_child(confirm_row, 0);
     if (out_confirm_row) *out_confirm_row = confirm_row;
 
-    lv_obj_t * cancel_row = add_popup_action_row(popup, cancel_text, cancel_color, cancel_cb, NULL);
+    lv_obj_t * cancel_row = cancel_text
+        ? add_popup_action_row(popup, cancel_text, cancel_color, cancel_cb, NULL) : NULL;
     if (out_cancel_row) *out_cancel_row = cancel_row;
 
     return popup;

@@ -11,10 +11,14 @@
 #include "../../core/persistence/settings.h"
 #include "../../network/firmware/firmware_ota.h"
 #include "../../core/updates/rootfs_update.h"
+#include "../../core/system/runtime/app_version.h"
 #include "../../network/store/plugins/plugin_store.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #define CHECK_INTERVAL_SECONDS (24 * 60 * 60)
 #define CLOCK_PLAUSIBLE_EPOCH 1767225600 /* 2026-01-01 00:00:00 UTC */
@@ -36,6 +40,20 @@ static char firmware_version[64];
 static gui_popup_t prompt_popup;
 static lv_obj_t * prompt_title;
 static lv_obj_t * prompt_body;
+
+/* First boot of a modified build: one-button notice; the only way out is the
+ * acknowledgement button (the backdrop has no click handler, so a back swipe
+ * or tap outside does nothing). Keyed by release label so each new system image
+ * warns once, while the same image does not nag on every boot. */
+#ifdef HOST_BUILD
+#define MODIFIED_ACK_PATH "./.compas/modified_build_ack"
+#else
+#define MODIFIED_ACK_PATH "/usr/data/.compas/modified_build_ack"
+#endif
+static gui_popup_t modified_popup;
+static lv_obj_t * modified_title;
+static bool modified_ack_checked;
+static bool modified_acked;
 
 static int64_t clock_now(void) {
     return (int64_t) time(NULL);
@@ -157,7 +175,64 @@ static void prompt_update_cb(lv_event_t * e) {
     }
 }
 
+static bool modified_build_acknowledged(void) {
+    if (modified_ack_checked) return modified_acked;
+    modified_ack_checked = true;
+    modified_acked = false;
+    const char * label = app_version_label();
+    if (!label || !*label) return false;
+    FILE * f = fopen(MODIFIED_ACK_PATH, "rb");
+    if (!f) return false;
+    char line[128] = "";
+    bool ok = fgets(line, sizeof(line), f) != NULL;
+    fclose(f);
+    if (!ok) return false;
+    char * end = line + strlen(line);
+    while (end > line && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+    modified_acked = strcmp(line, label) == 0;
+    return modified_acked;
+}
+
+static void modified_build_ack_write(void) {
+    const char * label = app_version_label();
+    if (!label || !*label) return;
+    mkdir("/usr/data/.compas", 0755);
+    char temp[sizeof(MODIFIED_ACK_PATH) + 8];
+    snprintf(temp, sizeof(temp), "%s.tmp", MODIFIED_ACK_PATH);
+    FILE * f = fopen(temp, "wb");
+    bool ok = f && fprintf(f, "%s\n", label) > 0;
+    if (f) {
+        ok = fflush(f) == 0 && ok;
+        ok = fsync(fileno(f)) == 0 && ok;
+        ok = fclose(f) == 0 && ok;
+    }
+    if (!ok || rename(temp, MODIFIED_ACK_PATH) != 0) {
+        unlink(temp);
+        return;
+    }
+    modified_ack_checked = true;
+    modified_acked = true;
+}
+
+static void modified_build_ack_cb(lv_event_t * e) {
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+    modified_build_ack_write();
+    gui_popup_hide(&modified_popup);
+}
+
+static void poll_modified_build(void) {
+    if (!modified_popup.popup || gui_popup_is_visible(&modified_popup)) return;
+    if (modified_build_acknowledged()) return;
+    if (gui_navigation_transition_in_progress() || gui_popup_backdrop_visible() || user_in_update_flow()) return;
+    gui_popup_show(&modified_popup);
+}
+
 void gui_update_notify_build_popup(void) {
+    modified_popup.popup = build_confirm_popup(
+        TR("Modified build notice"), LV_LABEL_LONG_WRAP, &modified_title,
+        TR("This is a modified build of Compas. It may introduce unknown issues, and they are not caused by the original author."),
+        TR("I understand"), accent_lv_color(), modified_build_ack_cb, NULL,
+        NULL, lv_color_white(), NULL, NULL, NULL, &modified_popup.backdrop);
     prompt_popup.popup = build_confirm_popup_with_labels(
         "", LV_LABEL_LONG_WRAP, &prompt_title, "", &prompt_body, TR("Update now"), NULL, accent_lv_color(),
         prompt_update_cb, NULL, TR("Later"), lv_color_white(), prompt_later_cb, NULL, prompt_later_cb,
@@ -165,6 +240,9 @@ void gui_update_notify_build_popup(void) {
 }
 
 void gui_update_notify_teardown(void) {
+    gui_popup_teardown(&modified_popup);
+    modified_title = NULL;
+    modified_ack_checked = false;
     gui_popup_teardown(&prompt_popup);
     prompt_title = prompt_body = NULL;
     prompt_showing = false;
@@ -199,6 +277,8 @@ static void poll_prompt(void) {
 }
 
 void gui_update_notify_poll(void) {
+    poll_modified_build();
+    if (!modified_build_acknowledged()) return;
     if (open_firmware_pending && !gui_navigation_transition_in_progress()) {
         open_firmware_pending = false;
         gui_updates_start_firmware_online();
