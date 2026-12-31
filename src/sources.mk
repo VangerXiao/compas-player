@@ -1,4 +1,4 @@
-# The player's source files, one per line and sorted. Add new ones here.
+﻿# The player's source files, one per line and sorted. Add new ones here.
 
 APP_SRCS = \
     src/app/main.c \
@@ -97,6 +97,7 @@ APP_SRCS = \
     src/core/updates/firmware_update.c \
     src/core/updates/player_install.c \
     src/core/updates/player_update.c \
+    src/core/updates/rootfs_update.c \
     src/hardware/device/device_config.c \
     src/hardware/device/headphone_status.c \
     src/hardware/indicators/backlight.c \
