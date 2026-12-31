@@ -8,6 +8,7 @@
 #include "../../core/updates/firmware_update.h"
 #include "../../network/firmware/firmware_ota.h"
 #include "../../core/updates/player_update.h"
+#include "../../core/updates/rootfs_update.h"
 #include "../../core/system/lifecycle/idle_shutdown.h"
 #include "../../core/system/runtime/app_version.h"
 #include "../text/i18n/i18n.h"
@@ -19,6 +20,13 @@ static gui_popup_t firmware_update_popup;
 static lv_obj_t * firmware_update_popup_title;
 static char firmware_update_selected_path[512];
 static bool manual_update_ui_active;
+
+static void firmware_source_rootfs_sd_cb(lv_event_t * e);
+static void rootfs_local_confirm_cb(lv_event_t * e);
+static void rootfs_local_cancel_cb(lv_event_t * e);
+static gui_popup_t rootfs_local_popup;
+static lv_obj_t * rootfs_local_title;
+static char rootfs_local_path[512];
 static gui_busy_handle_t manual_update_busy;
 static int update_ui_last_phase = -1;
 static bool update_ui_last_delayed;
@@ -237,9 +245,9 @@ static void build_player_update_popups(void) {
 
 void gui_updates_player_row_cb(lv_event_t * e) {
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
-    /* Capture before showing the menu so it is not baked into its own backdrop. */
-    if (player_update_backdrop) gui_popup_backdrop_show(player_update_backdrop);
-    if (player_update_menu) lv_obj_remove_flag(player_update_menu, LV_OBJ_FLAG_HIDDEN);
+    /* Player-only online updates are disabled in the multi-boot builds; the
+     * player is part of the card system image updated above. */
+    show_info_toast(TR("The player is updated together with the system image. Use Firmware update above."));
 }
 
 static void poll_player_update(void) {
@@ -302,7 +310,7 @@ static void firmware_source_backdrop_cb(lv_event_t * e) {
 
 static void show_ota_install_popup(const char * release_label) {
     lv_label_set_text_fmt(ota_install_title,
-                          TR("Downloaded and verified firmware release:\n%s\n\nInstall now? The device reboots into recovery to flash it. Do not turn it off until it restarts."),
+                          TR("Downloaded and verified system image:\n%s\n\nInstall now? The card system image (.Firmware/compas/rootfs.squashfs) will be replaced and the device restarts. Kernel, boot hook and user data are untouched."),
                           release_label);
     gui_popup_show(&ota_install_popup);
 }
@@ -311,44 +319,13 @@ static void firmware_source_sd_cb(lv_event_t * e) {
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
     hide_firmware_source_menu();
     if (!firmware_usb_ready()) return;
-    /* An online check/download/install worker is running (reachable even
-     * from here: the busy screen allows swiping back to the player and
-     * back into Settings). Refuse outright rather than falling through to
-     * the unchecked manual path -- that worker may be about to replace the
-     * very image this would install. */
-    if (ota_ui_active || firmware_ota_busy()) {
+    if (ota_ui_active || rootfs_update_busy()) {
         show_error_toast(TR("An update is already in progress"));
         return;
     }
-    /* A verified online download goes through the same re-check, battery
-     * gate and parking as installing it right after the download. */
-    firmware_ota_release_t pending;
-    firmware_ota_pending_t state = firmware_ota_pending(&pending);
-    if (state == FIRMWARE_OTA_PENDING_VALID) show_ota_install_popup(pending.label);
-    else if (state == FIRMWARE_OTA_PENDING_REJECTED) {
-        /* A stale record from an earlier online attempt says nothing about
-         * a file the user put on the card: clear it and take the manual
-         * path (the image's contents are then checked by recovery). Only
-         * a marker for a failed image still at the root keeps refusing. */
-        firmware_ota_discard_t discard = firmware_ota_discard_stale_pending();
-        if (discard == FIRMWARE_OTA_DISCARD_REMOVED) firmware_update_from_sd();
-        else if (discard == FIRMWARE_OTA_DISCARD_BUSY) show_error_toast(TR("An update is already in progress"));
-        else if (discard == FIRMWARE_OTA_DISCARD_IO_ERROR)
-            show_error_toast(TR("Cannot read the update record on the SD card. Check the card and try again."));
-        else if (discard == FIRMWARE_OTA_DISCARD_NOT_STALE) {
-            /* The record changed state since the query: dispatch afresh. */
-            state = firmware_ota_pending(&pending);
-            if (state == FIRMWARE_OTA_PENDING_VALID) show_ota_install_popup(pending.label);
-            else if (state == FIRMWARE_OTA_PENDING_NONE) firmware_update_from_sd();
-            else if (state == FIRMWARE_OTA_PENDING_UNREADABLE)
-                show_error_toast(TR("Cannot read the update record on the SD card. Check the card and try again."));
-            else show_error_toast(TR("The previous download is incomplete or invalid. Remove the update file from the SD card, tap Install from SD card, then copy the new file and try again."));
-        }
-        else show_error_toast(TR("The previous download is incomplete or invalid. Remove the update file from the SD card, tap Install from SD card, then copy the new file and try again."));
-    }
-    else if (state == FIRMWARE_OTA_PENDING_UNREADABLE)
-        show_error_toast(TR("Cannot read the update record on the SD card. Check the card and try again."));
-    else firmware_update_from_sd();
+    /* Local full-firmware UPT install is kept as an explicit recovery path;
+     * it still flashes mtd1/mtd2 through HiBy recovery. */
+    firmware_update_from_sd();
 }
 
 void gui_updates_start_firmware_online(void) {
@@ -357,7 +334,7 @@ void gui_updates_start_firmware_online(void) {
         show_error_toast(TR("Turn on Wi-Fi and connect first"));
         return;
     }
-    if (ota_ui_active || !firmware_ota_start_check()) {
+    if (ota_ui_active || !rootfs_update_start_check()) {
         show_error_toast(TR("An update is already in progress"));
         return;
     }
@@ -378,28 +355,28 @@ static void firmware_source_online_cb(lv_event_t * e) {
 static void ota_offer_cancel_cb(lv_event_t * e) {
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
     gui_popup_hide(&ota_offer_popup);
-    firmware_ota_reset();
+    rootfs_update_reset();
 }
 
 static void ota_offer_download_cb(lv_event_t * e) {
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
     gui_popup_hide(&ota_offer_popup);
     if (!firmware_usb_ready()) return;
-    if (!firmware_ota_start_download()) {
+    if (!rootfs_update_start_download()) {
         show_error_toast(TR("Could not start the download"));
-        firmware_ota_reset();
+        rootfs_update_reset();
         return;
     }
     ota_ui_active = true;
-    ota_busy = gui_busy_show(TR("Downloading update"), TR("This may take a while"));
+    ota_busy = gui_busy_show(TR("Downloading system image"), TR("This may take a while"));
     gui_busy_set_progress(ota_busy, 0);
 }
 
 static void ota_install_later_cb(lv_event_t * e) {
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
     gui_popup_hide(&ota_install_popup);
-    show_info_toast(TR("Update saved. Install from firmware update > install from SD card."));
-    firmware_ota_reset();
+    show_info_toast(TR("System image downloaded. Open the update menu again to install it."));
+    rootfs_update_reset();
 }
 
 static void ota_install_now_cb(lv_event_t * e) {
@@ -407,25 +384,30 @@ static void ota_install_now_cb(lv_event_t * e) {
     gui_popup_hide(&ota_install_popup);
     if (!firmware_usb_ready()) return;
     char error[160];
-    if (ota_ui_active || !firmware_ota_start_install(error, sizeof(error))) {
+    if (ota_ui_active || !rootfs_update_start_install(error, sizeof(error))) {
         show_error_toast(ota_ui_active ? TR("An update is already in progress") : error);
         return;
     }
     ota_ui_active = true;
     update_ui_last_phase = -1;
-    ota_busy = gui_busy_show(TR("Preparing update"), TR("Checking the file on the SD card"));
+    ota_busy = gui_busy_show(TR("Installing system image"), TR("Verifying and replacing the card system image"));
 }
 
 static void build_firmware_ota_popups(void) {
     const menu_popup_row_t rows[] = {
         { TR("Check for online update"), firmware_source_online_cb, false },
-        { TR("Install from SD card"), firmware_source_sd_cb, false },
+        { TR("Install system image from SD card"), firmware_source_rootfs_sd_cb, false },
+        { TR("Install full firmware (UPT) from SD card"), firmware_source_sd_cb, false },
         { TR("Cancel"), firmware_source_backdrop_cb, false, true },
     };
     firmware_source_menu = build_menu_popup(rows, (int) (sizeof(rows) / sizeof(rows[0])),
                                             firmware_source_backdrop_cb, &firmware_source_backdrop);
     add_update_menu_description(firmware_source_menu,
-                                TR("Update the entire CompásOS. Flashing firmware contains bootloader, player, kernel and drivers."));
+                                TR("Online and SD-card system image updates replace only the card Compas rootfs. The UPT option is the older full-firmware path and overwrites multi-boot."));
+    rootfs_local_popup.popup = build_confirm_popup(
+        "", LV_LABEL_LONG_WRAP, &rootfs_local_title, NULL, TR("Install & restart"), lv_color_hex(GUI_BREEZE_NEGATIVE),
+        rootfs_local_confirm_cb, NULL, TR("Cancel"), accent_lv_color(), rootfs_local_cancel_cb, NULL,
+        rootfs_local_cancel_cb, &rootfs_local_popup.backdrop);
     ota_offer_popup.popup = build_confirm_popup(
         "", LV_LABEL_LONG_WRAP, &ota_offer_title, NULL, TR("Download"), accent_lv_color(), ota_offer_download_cb, NULL,
         TR("Cancel"), accent_lv_color(), ota_offer_cancel_cb, NULL, ota_offer_cancel_cb, &ota_offer_popup.backdrop);
@@ -433,6 +415,51 @@ static void build_firmware_ota_popups(void) {
         "", LV_LABEL_LONG_WRAP, &ota_install_title, NULL, TR("Install & reboot"), lv_color_hex(GUI_BREEZE_NEGATIVE),
         ota_install_now_cb, NULL, TR("Later"), accent_lv_color(), ota_install_later_cb, NULL, ota_install_later_cb,
         &ota_install_popup.backdrop);
+}
+
+static void rootfs_local_cancel_cb(lv_event_t * e) {
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+    gui_popup_hide(&rootfs_local_popup);
+    rootfs_local_path[0] = '\0';
+}
+
+static void rootfs_local_confirm_cb(lv_event_t * e) {
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+    gui_popup_hide(&rootfs_local_popup);
+    if (!firmware_usb_ready()) return;
+    if (ota_ui_active || rootfs_update_busy()) {
+        show_error_toast(TR("An update is already in progress"));
+        return;
+    }
+    char error[160];
+    if (!rootfs_update_start_local_install(rootfs_local_path, error, sizeof(error))) {
+        show_error_toast(error[0] ? error : TR("Could not start the installation"));
+        return;
+    }
+    ota_ui_active = true;
+    update_ui_last_phase = -1;
+    ota_busy = gui_busy_show(TR("Installing system image"), TR("Verifying and replacing the card system image"));
+}
+
+static void firmware_source_rootfs_sd_cb(lv_event_t * e) {
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+    hide_firmware_source_menu();
+    if (!firmware_usb_ready()) return;
+    if (ota_ui_active || rootfs_update_busy()) {
+        show_error_toast(TR("An update is already in progress"));
+        return;
+    }
+    char error[160];
+    if (!rootfs_update_scan_local(rootfs_local_path, sizeof(rootfs_local_path), error, sizeof(error))) {
+        show_error_toast(error[0] ? error : TR("No system image found on the SD card"));
+        return;
+    }
+    const char * filename = strrchr(rootfs_local_path, '/');
+    filename = filename ? filename + 1 : rootfs_local_path;
+    lv_label_set_text_fmt(rootfs_local_title,
+                          TR("Install this system image?\n%s\n\nOnly the card Compas rootfs is replaced; kernel, boot hook and user data are untouched. The device restarts."),
+                          filename);
+    gui_popup_show(&rootfs_local_popup);
 }
 
 void firmware_update_row_cb(lv_event_t * e) {
@@ -468,21 +495,21 @@ void poll_firmware_ota(void) {
         }
     }
     if (!ota_ui_active) return;
-    firmware_ota_status_t status;
-    firmware_ota_get_status(&status);
+    rootfs_update_status_t status;
+    rootfs_update_get_status(&status);
     switch (status.state) {
-        case FIRMWARE_OTA_CHECKING:
-        case FIRMWARE_OTA_INSTALLING: /* success reboots from the worker */
+        case ROOTFS_UPDATE_CHECKING:
+        case ROOTFS_UPDATE_INSTALLING: /* success reboots from the worker */
             return;
-        case FIRMWARE_OTA_DOWNLOADING:
+        case ROOTFS_UPDATE_DOWNLOADING:
             gui_busy_set_progress(ota_busy, status.percent);
             return;
-        case FIRMWARE_OTA_CHECKED:
+        case ROOTFS_UPDATE_CHECKED:
             gui_busy_hide(ota_busy);
             ota_ui_active = false;
             if (status.newer)
                 lv_label_set_text_fmt(ota_offer_title,
-                                      TR("Available firmware release:\n%s\nInstalled:\n%s\n\nDownload it now? This may take a while."),
+                                      TR("Available system image release:\n%s\nInstalled:\n%s\n\nDownload it now? This may take a while."),
                                       status.release.label, status.installed);
             else
                 lv_label_set_text_fmt(ota_offer_title,
@@ -490,19 +517,19 @@ void poll_firmware_ota(void) {
                                       status.installed, status.release.label);
             gui_popup_show(&ota_offer_popup);
             return;
-        case FIRMWARE_OTA_READY:
+        case ROOTFS_UPDATE_READY:
             gui_busy_hide(ota_busy);
             ota_ui_active = false;
-            firmware_ota_reset(); /* the record on the card carries it from here */
             show_ota_install_popup(status.release.label);
             return;
-        case FIRMWARE_OTA_FAILED:
+        case ROOTFS_UPDATE_FAILED:
             gui_busy_hide(ota_busy);
             ota_ui_active = false;
             show_error_toast(status.error);
-            firmware_ota_reset();
+            rootfs_update_reset();
             return;
-        case FIRMWARE_OTA_IDLE:
+        case ROOTFS_UPDATE_IDLE:
+        default:
             gui_busy_hide(ota_busy);
             ota_ui_active = false;
             return;
@@ -531,9 +558,10 @@ void gui_updates_teardown(void) {
     ui_delete(&player_update_menu);
     ui_delete(&player_update_backdrop);
     gui_popup_teardown(&firmware_update_popup);
+    gui_popup_teardown(&rootfs_local_popup);
     gui_popup_teardown(&ota_offer_popup);
     gui_popup_teardown(&ota_install_popup);
-    ota_offer_title = ota_install_title = NULL;
+    ota_offer_title = ota_install_title = rootfs_local_title = NULL;
     if (firmware_source_backdrop) gui_popup_backdrop_hide(firmware_source_backdrop);
     ui_delete(&firmware_source_menu);
     ui_delete(&firmware_source_backdrop);

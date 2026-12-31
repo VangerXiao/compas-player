@@ -10,6 +10,7 @@
 #include "../widgets/builders/screen_builders.h"
 #include "../../core/persistence/settings.h"
 #include "../../network/firmware/firmware_ota.h"
+#include "../../core/updates/rootfs_update.h"
 #include "../../network/store/plugins/plugin_store.h"
 #include <stdio.h>
 #include <string.h>
@@ -77,9 +78,12 @@ static void maybe_start_check(void) {
     looked = true;
     last_look_ms = lv_tick_get();
     look_spacing_ms = LOOK_SPACING_MS;
-    if (!check_due() || user_in_update_flow() || firmware_ota_busy() || plugin_store_busy()) return;
+    if (!check_due() || user_in_update_flow() || rootfs_update_busy() || plugin_store_busy()) return;
     look_spacing_ms = ATTEMPT_SPACING_MS;
-    if (firmware_ota_start_check()) check_stage = CHECK_FIRMWARE;
+    /* Old online firmware/player OTA is disabled in the multi-boot builds.
+     * The card-rootfs updater is manual (Settings > Updates > Firmware update);
+     * keep the automatic check for plugin updates only. */
+    start_plugin_check();
 }
 
 static void queue_prompt(prompt_kind_t kind) {

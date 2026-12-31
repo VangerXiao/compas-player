@@ -323,7 +323,6 @@ static void auto_update_check_switch_event_cb(lv_event_t * e) {
 static lv_obj_t * build_settings_updates_screen(void) {
     pill_list_item_t items[] = {
         { TR("Firmware update"), PILL_ACCESSORY_CHEVRON, false, firmware_update_row_cb, NULL, NULL },
-        { TR("Player update"), PILL_ACCESSORY_CHEVRON, false, gui_updates_player_row_cb, NULL, NULL },
         { TR("Plugins & layouts"), PILL_ACCESSORY_CHEVRON, false, settings_plugins_layouts_updates_row_cb, NULL, NULL },
         { TR("Check for updates automatically"), PILL_ACCESSORY_TOGGLE, current_settings.auto_update_check,
           NULL, auto_update_check_switch_event_cb, NULL },
