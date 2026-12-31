@@ -3,15 +3,13 @@
 #include <stdlib.h>
 
 #include "pinyin.h"
+#include "utf8_util.h"
 
-/* Mirrors tc_collate_compare(): sort key first, raw text as the tiebreak. */
+/* The browse collation now lives in utf8_collate_compare() (pinyin initials
+ * are emitted at the same +2 offset as Latin letters). Keep this test on that
+ * API so it fails the build/CI if the collation contract regresses. */
 static int collate(const char * a, const char * b) {
-    char ka[128], kb[128];
-    pinyin_sort_key(a, ka, sizeof(ka));
-    pinyin_sort_key(b, kb, sizeof(kb));
-    int c = strcasecmp(ka, kb);
-    if (c) return c;
-    return strcasecmp(a, b);
+    return utf8_collate_compare(a, b);
 }
 
 static int cmp_qsort(const void * a, const void * b) { return collate(*(const char **) a, *(const char **) b); }
@@ -20,13 +18,6 @@ int main(void) {
     const char * names[] = {"周杰伦", "邓紫棋", "稻香", "阿杜", "Beatles", "Adele", "青花瓷", "七里香"};
     size_t n = sizeof(names) / sizeof(names[0]);
     int failures = 0;
-
-    printf("keys:\n");
-    for (size_t i = 0; i < n; i++) {
-        char k[128];
-        pinyin_sort_key(names[i], k, sizeof(k));
-        printf("  %-10s -> %s\n", names[i], k);
-    }
 
     const char * sorted[8];
     memcpy(sorted, names, sizeof(names));
