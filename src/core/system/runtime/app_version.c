@@ -5,7 +5,7 @@
  * (for example "Weekly Beta 2026-09-02"); ordinary local/host builds use the
  * explicit fallback below instead of pretending to be a published beta. */
 #ifndef APP_RELEASE_LABEL
-  #define APP_RELEASE_LABEL "v1.6.6_CNEnhanced"
+  #define APP_RELEASE_LABEL "v1.6.7_CNEnhanced"
 #endif
 
 #if defined(BOARD_R3PROII)
