@@ -7,7 +7,9 @@ differs per device.
 ```
 packaging/multiboot/
   common/          pack_upt.sh, patch_modules.sh, patch_module_vermagic.py
-  r1/              S20switch, bootmenu.c, gen_bootmenu.py, assets/, S99shutdown_logo
+  r1/              S20switch, bootmenu.c, gen_bootmenu.py, build_upt.sh,
+                   assets/ (logo PNGs + gradient boot logo), rows/ (pre-rendered
+                   row_<id>_{normal,selected}.raw), S99shutdown_logo
   r3ii_2025/       S20switch, bootmenu.c, gen_bootmenu.py, assets/
 ```
 
@@ -77,6 +79,27 @@ packaging/multiboot/common/pack_upt.sh --base base --kernel xImage --out out.upt
 `pack_upt.sh` writes the same layout the stock updater expects: 512 KiB chunks
 named `<image>.<index>.<md5>` with an md5 chain, `ota_update.in`, `ota_config.in`
 and an ISO9660 container.
+
+### One-command R1 UPT build
+
+`r1/build_upt.sh` does the R1 menu/hook/logo steps and packs the image:
+
+```sh
+packaging/multiboot/r1/build_upt.sh \
+    --base /build/r1_final_ck \
+    --kernel /build/mb_upstream/compas166/parts/xImage \
+    --out r1_multiboot.upt \
+    --outdir /build/upt_out
+# add --firmware /build/r1pkg to also emit <out>_test.zip (UPT + .Firmware)
+```
+
+It installs `S20switch`, compiles `bootmenu.c` with the MIPS musl cross compiler,
+installs the row assets from `r1/rows/` (set `REGEN_ROWS=1` to rebuild them from
+`r1/assets/` with python3 + Pillow), installs
+`r1/assets/logo_r1_gradient.jpeg` as `/etc/logo.jpeg`, `logo1.jpeg` and
+`logo2.jpeg` (all three identical; md5 `6b8809cba1f8f7ca9a7f443c1e02013d`), then
+calls `common/pack_upt.sh`. The gradient HiBy logo is the R1 boot-splash rule:
+do not restore the old light/dark/gold images.
 
 ## Devices
 
