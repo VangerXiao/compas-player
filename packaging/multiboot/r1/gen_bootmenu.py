@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Render the R1 (480x800) multi-boot frames.
+"""Render the R1 (480x800) multi-boot row assets.
 
 The menu carries no text at all: every row is the system's own mark, and the
 countdown is a bar the on-device program draws itself (see bootmenu.c). That is
 what keeps one image valid for every language -- there is nothing to translate.
+
+Only installed targets are drawn at runtime, so the renderer produces one
+normal and one selected strip per target instead of full-screen frames:
+
+    row_<id>_normal.raw    row_<id>_selected.raw
+
+The strips are 480 x 117 RGB24 (ROW_H + 1 keeps the rounded bottom border) and
+bootmenu.c composes the visible rows vertically, centred in the menu area.
 
 Marks are supplied from outside the repository (they belong to their projects):
 
@@ -34,20 +42,20 @@ ROW_FILL = (22, 25, 31)
 ROW_EDGE = (44, 48, 56)
 ACCENT = (86, 170, 230)
 
-# (asset, height) -- icons keep a square look, wordmarks stay thin.
+# (target id, asset, height) -- icons keep a square look, wordmarks stay thin.
 ROWS = [
-    ("hiby.png", 76),
-    ("compas.png", 40),
-    ("sonix.png", 76),
-    ("rockbox.png", 38),
-    ("gabagool.png", 40),
+    ("stock",    "hiby.png", 76),
+    ("compas",   "compas.png", 40),
+    ("sonix",    "sonix.png", 76),
+    ("rockbox",  "rockbox.png", 38),
+    ("gabagool", "gabagool.png", 40),
 ]
 
 MARGIN = 26
 ROW_H = 116
 ROW_GAP = 14
-TOP = 80
-RADIUS = 14
+ROW_PIX_H = ROW_H + 1
+RADIUS = 12
 
 
 def fit(img, height):
@@ -55,40 +63,39 @@ def fit(img, height):
     return img.resize((max(1, int(img.width * scale)), height), Image.LANCZOS)
 
 
-def frame(selected):
-    img = Image.new("RGB", (W, H), BG)
+def row_image(asset, height, active):
+    img = Image.new("RGB", (W, ROW_PIX_H), BG)
     d = ImageDraw.Draw(img)
 
-    for i, (asset, height) in enumerate(ROWS):
-        y = TOP + i * (ROW_H + ROW_GAP)
-        active = i == selected
-        d.rounded_rectangle(
-            [MARGIN, y, W - MARGIN, y + ROW_H],
-            radius=RADIUS,
-            fill=SEL_FILL if active else ROW_FILL,
-            outline=SEL_EDGE if active else ROW_EDGE,
-            width=2,
-        )
-        art = Image.open(os.path.join(ASSETS, asset)).convert("RGBA")
-        art = fit(art, height)
-        img.paste(art, ((W - art.width) // 2, y + (ROW_H - art.height) // 2), art)
+    d.rounded_rectangle(
+        [MARGIN, 0, W - MARGIN, ROW_H],
+        radius=RADIUS,
+        fill=SEL_FILL if active else ROW_FILL,
+        outline=SEL_EDGE if active else ROW_EDGE,
+        width=2,
+    )
+    art = Image.open(os.path.join(ASSETS, asset)).convert("RGBA")
+    art = fit(art, height)
+    img.paste(art, ((W - art.width) // 2, (ROW_H - art.height) // 2), art)
 
-        # A short accent bar on the selected row, so the choice reads at a glance
-        # even when the mark happens to be mostly dark.
-        if active:
-            d.rounded_rectangle([MARGIN + 8, y + ROW_H // 2 - 20,
-                                 MARGIN + 12, y + ROW_H // 2 + 20],
-                                radius=2, fill=ACCENT)
+    # A short accent bar on the selected row, so the choice reads at a glance
+    # even when the mark happens to be mostly dark.
+    if active:
+        d.rounded_rectangle([MARGIN + 8, ROW_H // 2 - 20,
+                             MARGIN + 12, ROW_H // 2 + 20],
+                            radius=2, fill=ACCENT)
     return img
 
 
 def main():
-    for i in range(len(ROWS)):
-        path = os.path.join(OUT, f"bootmenu_{i}.raw")
-        with open(path, "wb") as f:
-            f.write(frame(i).tobytes())
-        print(path, f"{W}x{H} RGB24")
-    print("rows:", len(ROWS), "(no text, no countdown art)")
+    os.makedirs(OUT, exist_ok=True)
+    for target, asset, height in ROWS:
+        for active, state in ((False, "normal"), (True, "selected")):
+            path = os.path.join(OUT, f"row_{target}_{state}.raw")
+            with open(path, "wb") as f:
+                f.write(row_image(asset, height, active).tobytes())
+            print(path, f"{W}x{ROW_PIX_H} RGB24")
+    print("targets:", len(ROWS), "(no text, no countdown art)")
 
 
 if __name__ == "__main__":

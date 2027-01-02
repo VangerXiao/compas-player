@@ -5,8 +5,8 @@
 # "rockbox" starts that system; anything else (or no card, or a missing image)
 # leaves HiByOS to start normally, so pulling the card is always a way back.
 #
-# Holding a key while the device starts opens the menu, which writes the same
-# marker. Runs before S21mount_ubifs, and takes /dev, /proc and /sys with it
+# Holding a key while the device starts opens the menu, which only lists
+# installed targets and writes the same marker. Runs before S21mount_ubifs, and takes /dev, /proc and /sys with it
 # into the chroot, so the rest of the stock init cannot start competing
 # services.
 case "$1" in
@@ -59,6 +59,20 @@ start)
 
     LOG=$FW/boot_switch.log
 
+    # A target is shown in the boot menu and accepted here only when its
+    # install is actually present on the card.  HiByOS is always present; a
+    # legacy card-root .rockbox is always treated as Rockbox (never gabagoolOS).
+    target_installed() {
+        case "$1" in
+            stock) return 0 ;;
+            compas) [ -f "$FW/compas/rootfs.squashfs" ] ;;
+            sonix) [ -f "$FW/sonix/rootfs.squashfs" ] ;;
+            rockbox) [ -d "$FW/rockbox" ] || [ -d /tmp/sd/.rockbox ] ;;
+            gabagool) [ "$FW" != /tmp/sd ] && [ -d "$FW/gabagool" ] ;;
+            *) return 1 ;;
+        esac
+    }
+
     # CompasOS writes the card root boot_target.txt (it only sees the card at
     # /usr/data/mnt/sd_0).  With the .Firmware/ layout the selector reads
     # $FW/boot_target.txt, so present the same file at the card root for every
@@ -73,7 +87,7 @@ start)
     # key it returns at once (status 3), so a normal boot costs nothing. The
     # menu writes the marker itself.
     if [ -x /usr/bin/bootmenu ]; then
-        /usr/bin/bootmenu "$FW/boot_target.txt" 10 >/dev/null 2>&1
+        /usr/bin/bootmenu "$FW/boot_target.txt" 10 /tmp/sd >/dev/null 2>&1
         log "bootmenu exit=$?"
     fi
 
@@ -99,7 +113,14 @@ start)
     log "=== $(date) uptime=$(cat /proc/uptime) target=[$TARGET]"
 
     case "$TARGET" in
-        compas|sonix|rockbox|gabagool) ;;
+        compas|sonix|rockbox|gabagool)
+            if ! target_installed "$TARGET"; then
+                log "target [$TARGET] is not installed; falling back to HiByOS"
+                printf '%s\n' stock > "$FW/boot_target.txt"
+                umount /tmp/sd 2>/dev/null
+                exit 0
+            fi
+            ;;
         *)
             log "no switch requested; staying in HiByOS"
             umount /tmp/sd 2>/dev/null
@@ -168,7 +189,10 @@ start)
                 fi
             fi
             if [ "$TARGET" = gabagool ] && [ -z "$RB_DIR" ]; then
-                log "gabagool not installed; booting the standard Rockbox"
+                log "gabagool vanished after selection; falling back to HiByOS"
+                printf '%s\n' stock > "$FW/boot_target.txt"
+                umount /tmp/sd 2>/dev/null
+                exit 0
             fi
 
             # GabagoolOS 1.6.6+ offers to install its own boot menu when it finds

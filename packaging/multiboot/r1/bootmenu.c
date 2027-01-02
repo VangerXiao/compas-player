@@ -1,16 +1,22 @@
-/* Boot menu for the R1: one frame per target, blitted straight to the
- * framebuffer, plus a countdown bar drawn in code.
+/* Boot menu for the R1: one row per installed target, composed onto the
+ * framebuffer at runtime, plus a countdown bar drawn in code.
  *
  * The menu shows no text at all: every row is the system's own logo, and the
  * remaining time is a bar along the bottom edge. That keeps it language-free --
- * one image serves every user, with no per-language assets.
+ * one set of row assets serves every user, with no per-language images.
+ *
+ * Only targets that are actually installed on the card are shown.  HiByOS is
+ * always present; CompasOS / SonixOS need their rootfs.squashfs;
+ * Rockbox needs .Firmware/rockbox or the legacy card-root .rockbox; gabagoolOS
+ * is only recognised in the .Firmware layout.  A legacy card-root .rockbox is
+ * presented as Rockbox regardless of what it contains.
  *
  * Runs from the HiByOS boot hook (S20switch) before the system starts, picks a
- * target, and writes it to the path given on the command line. Any failure --
- * no framebuffer, no input device, no frames -- exits non-zero so the hook can
- * fall back to the marker file it already has.
+ * target, and writes it to the marker file given on the command line. Any
+ * failure -- no framebuffer, no input device, missing row assets -- exits
+ * non-zero so the hook can fall back to the marker file it already has.
  *
- *   bootmenu <marker-file> [timeout-seconds]
+ *   bootmenu <marker-file> [timeout-seconds] [card-root]
  *
  * Keys: VOL+ / VOL- move, any other key confirms. The bar disappears for good as
  * soon as a key is pressed, so a deliberate choice never times out.
@@ -32,7 +38,6 @@
 
 #define WIDTH   480
 #define HEIGHT  800
-#define FRAME_BYTES (WIDTH * HEIGHT * 3)
 #define FRAME_DIR "/usr/share/bootmenu"
 
 /* The countdown is a thin bar along the bottom edge: it shrinks as time passes,
@@ -51,8 +56,27 @@
 #define BG_G 14
 #define BG_B 18
 
-static const char * const TARGETS[] = { "stock", "compas", "sonix", "rockbox", "gabagool" };
-#define OPTION_COUNT (int)(sizeof(TARGETS) / sizeof(TARGETS[0]))
+/* Row geometry.  Row assets are 480 x (ROW_H + 1) RGB24 strips; the +1 keeps
+ * the rounded border's bottom pixel, matching the old full-frame renderer. */
+#define ROW_H 116
+#define ROW_GAP 14
+#define ROW_PIX_H (ROW_H + 1)
+#define MENU_TOP 80
+#define MENU_BOTTOM (MENU_TOP + 5 * (ROW_H + ROW_GAP) - ROW_GAP)
+
+typedef struct {
+    const char * id;
+    const char * asset;
+} menu_target_t;
+
+static const menu_target_t TARGETS[] = {
+    { "stock",    "hiby" },
+    { "compas",   "compas" },
+    { "sonix",    "sonix" },
+    { "rockbox",  "rockbox" },
+    { "gabagool", "gabagool" },
+};
+#define TARGET_COUNT (int)(sizeof(TARGETS) / sizeof(TARGETS[0]))
 
 static int fb_fd = -1;
 static uint8_t * fb_map;
@@ -86,6 +110,12 @@ static void put_pixel(unsigned x, unsigned y, uint8_t r, uint8_t g, uint8_t b) {
     }
 }
 
+static void fill_bg(void) {
+    for (unsigned y = 0; y < HEIGHT; y++)
+        for (unsigned x = 0; x < WIDTH; x++)
+            put_pixel(x, y, BG_R, BG_G, BG_B);
+}
+
 static int blit_rgb24(const char * path, int dx, int dy, int w, int h) {
     FILE * f = fopen(path, "rb");
     if (!f) return -1;
@@ -101,10 +131,65 @@ static int blit_rgb24(const char * path, int dx, int dy, int w, int h) {
     return 0;
 }
 
-static int draw_frame(int index) {
-    char path[128];
-    snprintf(path, sizeof(path), FRAME_DIR "/bootmenu_%d.raw", index);
-    return blit_rgb24(path, 0, 0, WIDTH, HEIGHT);
+static int path_exists(const char * path, int want_dir) {
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return want_dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
+}
+
+/* Same rules as S20switch: the .Firmware layout wins when present; a legacy
+ * card-root .rockbox is always shown as Rockbox (never as gabagoolOS). */
+static int target_installed(int target, const char * root) {
+    const char * id = TARGETS[target].id;
+    char p[512];
+    if (!strcmp(id, "stock")) return 1;
+
+    snprintf(p, sizeof(p), "%s/.Firmware", root);
+    int new_layout = path_exists(p, 1);
+
+    if (!strcmp(id, "compas") || !strcmp(id, "sonix")) {
+        if (new_layout)
+            snprintf(p, sizeof(p), "%s/.Firmware/%s/rootfs.squashfs", root, id);
+        else
+            snprintf(p, sizeof(p), "%s/%s/rootfs.squashfs", root, id);
+        return path_exists(p, 0);
+    }
+    if (!strcmp(id, "rockbox")) {
+        if (new_layout) {
+            snprintf(p, sizeof(p), "%s/.Firmware/rockbox", root);
+            if (path_exists(p, 1)) return 1;
+        } else {
+            snprintf(p, sizeof(p), "%s/rockbox", root);
+            if (path_exists(p, 1)) return 1;
+        }
+        snprintf(p, sizeof(p), "%s/.rockbox", root);
+        return path_exists(p, 1);
+    }
+    if (!strcmp(id, "gabagool")) {
+        if (!new_layout) return 0;
+        snprintf(p, sizeof(p), "%s/.Firmware/gabagool", root);
+        return path_exists(p, 1);
+    }
+    return 0;
+}
+
+static int draw_row(int target, int selected, int y) {
+    char path[160];
+    snprintf(path, sizeof(path), FRAME_DIR "/row_%s_%s.raw",
+             TARGETS[target].id, selected ? "selected" : "normal");
+    return blit_rgb24(path, 0, y, WIDTH, ROW_PIX_H);
+}
+
+static int draw_menu(const int * visible, int count, int selected) {
+    fill_bg();
+    int total_h = count * ROW_H + (count - 1) * ROW_GAP;
+    int area_h = MENU_BOTTOM - MENU_TOP;
+    int y = MENU_TOP + (area_h - total_h) / 2;
+    for (int i = 0; i < count; i++) {
+        if (draw_row(visible[i], i == selected, y) != 0) return -1;
+        y += ROW_H + ROW_GAP;
+    }
+    return 0;
 }
 
 /* remaining/total are milliseconds. The whole track is repainted each time, so
@@ -196,12 +281,13 @@ static double elapsed_since(const struct timespec * start) {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <marker-file> [timeout]\n", argv[0]);
+        fprintf(stderr, "usage: %s <marker-file> [timeout] [card-root]\n", argv[0]);
         return 2;
     }
     const char * marker = argv[1];
     int timeout = argc > 2 ? atoi(argv[2]) : 10;
     if (timeout <= 0) timeout = 10;
+    const char * root = argc > 3 && argv[3][0] ? argv[3] : "/tmp/sd";
 
     if (open_framebuffer() != 0) { fprintf(stderr, "bootmenu: no framebuffer\n"); return 1; }
 
@@ -211,17 +297,28 @@ int main(int argc, char ** argv) {
 
     if (!any_key_down(fds, n)) return 3;
 
+    int visible[TARGET_COUNT];
+    int visible_count = 0;
+    for (int i = 0; i < TARGET_COUNT; i++)
+        if (target_installed(i, root)) visible[visible_count++] = i;
+    if (visible_count == 0) return 3;
+
     int selected = 0;
     FILE * m = fopen(marker, "r");
     if (m) {
         char buf[32] = "";
         if (fscanf(m, "%31s", buf) == 1) {
-            for (int i = 0; i < OPTION_COUNT; i++) if (!strcmp(buf, TARGETS[i])) selected = i;
+            for (int i = 0; i < visible_count; i++) {
+                if (!strcmp(buf, TARGETS[visible[i]].id)) selected = i;
+            }
         }
         fclose(m);
     }
 
-    if (draw_frame(selected) != 0) { fprintf(stderr, "bootmenu: frames missing\n"); return 1; }
+    if (draw_menu(visible, visible_count, selected) != 0) {
+        fprintf(stderr, "bootmenu: row assets missing\n");
+        return 1;
+    }
 
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -249,13 +346,13 @@ int main(int argc, char ** argv) {
         if (action == 2) { confirmed = 1; break; }
         if (action == 1 || action == -1) {
             interacted = 1;
-            selected = (selected + (action > 0 ? OPTION_COUNT - 1 : 1)) % OPTION_COUNT;
-            /* draw_frame repaints the bar area with the background, so the bar
+            selected = (selected + (action > 0 ? visible_count - 1 : 1)) % visible_count;
+            /* draw_menu repaints the bar area with the background, so the bar
              * is gone on the first key press and never comes back. */
-            draw_frame(selected);
+            draw_menu(visible, visible_count, selected);
         }
     }
 
     for (int i = 0; i < n; i++) close(fds[i]);
-    return write_marker(marker, TARGETS[selected]) == 0 ? 0 : 1;
+    return write_marker(marker, TARGETS[visible[selected]].id) == 0 ? 0 : 1;
 }
