@@ -29,6 +29,14 @@ without a system. A file named `safe` in the card root forces the stock system,
 and a file named `recovery` writes the `kernel2` flag and reboots into the
 recovery system, which can reflash from the card.
 
+On the R1 the boot menu checks the card before drawing and only lists targets
+that are actually installed: HiByOS always, CompasOS/SonixOS/Shelf only when
+their `rootfs.squashfs` exists, Rockbox when `.Firmware/rockbox` or the legacy
+card-root `.rockbox` exists, and gabagoolOS only when `.Firmware/gabagool`
+exists. A legacy card-root `.rockbox` is always presented as Rockbox. If the
+saved `boot_target.txt` points at a target that has since been removed, the hook
+resets it to `stock` and continues into HiByOS.
+
 ## Where the user data lives
 
 | System | Root | User data | Why |
@@ -56,9 +64,11 @@ python3 extract_upt_rootfs.py stock.upt stock.squashfs && unsquashfs stock.squas
 # 2. install the hook (and, on the R1, the menu and the shutdown logo)
 install -m 0755 packaging/multiboot/<device>/S20switch base/etc/init.d/S20switch
 
-# 3. compile the menu and render its frames (see the device's gen_bootmenu.py)
+# 3. compile the menu and render its assets (see the device's gen_bootmenu.py)
 mipsel-linux-musl-gcc -O2 -static -o bootmenu packaging/multiboot/<device>/bootmenu.c
-python3 packaging/multiboot/<device>/gen_bootmenu.py out/ <cjk.ttf> ...
+# R1: install row_<target>_{normal,selected}.raw into /usr/share/bootmenu/
+# R3II: install bootmenu_0..N.raw into /usr/share/bootmenu/
+BOOTMENU_ASSETS=<logo-dir> python3 packaging/multiboot/<device>/gen_bootmenu.py out/bootmenu/
 
 # 4. pack
 packaging/multiboot/common/pack_upt.sh --base base --kernel xImage --out out.upt
